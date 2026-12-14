@@ -62,6 +62,13 @@ make build-windows  # -> ./dist/keywave-studio-windows-amd64.exe (Windows PE32+ 
 make build-all      # Builds both targets
 ```
 
+### Automated GitHub Releases
+Pushing any version tag (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which automatically compiles and attaches both executables (`keywave-studio-linux-amd64` and `keywave-studio-windows-amd64.exe`) as workflow artifacts and GitHub Release downloads:
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ---
 
 ## ⌨️ CLI & Hotkey Usage

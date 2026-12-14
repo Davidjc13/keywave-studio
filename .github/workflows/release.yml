@@ -1,0 +1,73 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Linux & Windows Executables
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux GTK3 & WebKit2GTK development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev
+
+      - name: Build Linux executable (amd64)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" \
+            -o dist/keywave-studio-linux-amd64 .
+          chmod +x dist/keywave-studio-linux-amd64
+
+      - name: Build Windows executable (amd64)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w -H=windowsgui" \
+            -o dist/keywave-studio-windows-amd64.exe .
+
+      - name: Upload Linux executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keywave-studio-linux-amd64
+          path: dist/keywave-studio-linux-amd64
+          if-no-files-found: error
+
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keywave-studio-windows-amd64
+          path: dist/keywave-studio-windows-amd64.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with Linux & Windows executables
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/keywave-studio-linux-amd64
+            dist/keywave-studio-windows-amd64.exe
