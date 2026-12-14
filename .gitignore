@@ -1,0 +1,4 @@
+keywave-studio
+dist/
+*.o
+*.so

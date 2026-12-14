@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KeyWave Studio
+GenericName=Universal OpenRGB & Music Spectrum Studio
+Comment=Lightweight native Go RGB controller with real-time audio FFT spectrum, Ambilight, Telemetry HUD & Per-Key Painter
+Exec=@BINDIR@/keywave-studio
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;AudioVideo;
+Keywords=rgb;openrgb;keyboard;music;visualizer;led;ambilight;
+StartupWMClass=keywave-studio

@@ -1,0 +1,14 @@
+[Unit]
+Description=KeyWave Studio Universal Go RGB & Audio DSP Engine
+After=graphical-session.target openrgb.service
+Requires=openrgb.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/keywave-studio --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

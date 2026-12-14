@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# KeyWave Studio — Universal Cross-Distro Installer (Arch/CachyOS, Debian/Ubuntu, Fedora)
+# ==============================================================================
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKIP_DEPS=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-deps) SKIP_DEPS=true; shift ;;
+        *) shift ;;
+    esac
+done
+
+log() { printf '\033[1;36m[keywave]\033[0m %s\n' "$*"; }
+ok()  { printf '\033[1;32m  [ok]\033[0m %s\n' "$*"; }
+
+if [[ "$SKIP_DEPS" == false ]]; then
+    if command -v pacman >/dev/null 2>&1; then
+        log "Installing dependencies via pacman (Arch / CachyOS)..."
+        sudo pacman -S --needed go gcc pkgconf openrgb webkit2gtk-4.1 gtk3 libpulse grim
+    elif command -v apt-get >/dev/null 2>&1; then
+        log "Installing dependencies via apt (Ubuntu / Debian)..."
+        sudo apt-get update
+        sudo apt-get install -y golang-go build-essential pkg-config openrgb libwebkit2gtk-4.1-dev libgtk-3-dev pulseaudio-utils grim
+    elif command -v dnf >/dev/null 2>&1; then
+        log "Installing dependencies via dnf (Fedora)..."
+        sudo dnf install -y golang gcc pkgconf-pkg-config openrgb webkit2gtk4.1-devel gtk3-devel pulseaudio-utils grim
+    else
+        log "Unknown package manager — ensure Go, OpenRGB, GTK3, WebKit2GTK-4.1, and parecord are installed."
+    fi
+
+    sudo udevadm control --reload-rules || true
+    sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
+fi
+
+log "Building & installing KeyWave Studio..."
+make -C "$REPO_DIR" install
+ok "Installed binary to $HOME/.local/bin/keywave-studio and enabled background services!"
+echo "Run 'keywave-studio' from your launcher or terminal to open the Studio UI."
