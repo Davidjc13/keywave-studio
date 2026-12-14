@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os/exec"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +73,7 @@ func (d *StudioDaemon) Run() error {
 	mux.HandleFunc("/api/paint", d.handlePaint)
 	mux.HandleFunc("/api/preset", d.handlePreset)
 	mux.HandleFunc("/api/cycle", d.handleCycle)
+	mux.HandleFunc("/api/quit", d.handleQuit)
 	mux.HandleFunc("/api/stream", d.handleStream)
 
 	return http.ListenAndServe(d.listenAddr, mux)
@@ -473,12 +474,21 @@ func (d *StudioDaemon) handleCycle(w http.ResponseWriter, r *http.Request) {
 	d.ambi.SetActive(next == "ambilight")
 
 	go func(mode string) {
-		_ = exec.Command("notify-send", "-a", "KeyWave Studio", "-i", "input-keyboard",
-			"KeyWave Studio", labels[mode]).Run()
+		notifyModeToast("KeyWave Studio", labels[mode])
 	}(next)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(cfg)
+}
+
+func (d *StudioDaemon) handleQuit(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"ok":true}`))
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		d.orgb.Close()
+		os.Exit(0)
+	}()
 }
 
 func (d *StudioDaemon) handleStream(w http.ResponseWriter, r *http.Request) {

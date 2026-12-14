@@ -1,17 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/binary"
-	"io"
 	"math"
 	"math/cmplx"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -20,7 +12,7 @@ const (
 	SampleRate  = 48000
 	Channels    = 2
 	TargetFPS   = 30
-	ChunkFrames = SampleRate / TargetFPS // 1600 stereo frames
+	ChunkFrames = SampleRate / TargetFPS
 	FFTSize     = 2048
 )
 
@@ -126,22 +118,18 @@ func fftInPlace(x []complex128) {
 	}
 }
 
-func defaultPulseSink() string {
-	out, err := exec.Command("pactl", "get-default-sink").Output()
-	if err != nil {
-		return ""
+func buildBandTables(cols, sampleRate int) (binLo, binHi []int, tilt []float64) {
+	if sampleRate <= 0 {
+		sampleRate = SampleRate
 	}
-	return strings.TrimSpace(string(out))
-}
-
-func buildBandTables(cols int) (binLo, binHi []int, tilt []float64) {
-	minF, maxF := 42.0, 13500.0
+	minF := 42.0
+	maxF := math.Min(13500.0, float64(sampleRate)*0.45)
 	edges := make([]float64, cols+1)
 	ratio := math.Pow(maxF/minF, 1.0/float64(max(1, cols)))
 	for i := 0; i <= cols; i++ {
 		edges[i] = minF * math.Pow(ratio, float64(i))
 	}
-	binHz := float64(SampleRate) / float64(FFTSize)
+	binHz := float64(sampleRate) / float64(FFTSize)
 	binLo = make([]int, cols)
 	binHi = make([]int, cols)
 	tilt = make([]float64, cols)
@@ -169,7 +157,8 @@ func (a *AudioEngine) loop() {
 	cols := a.cols
 	a.mu.Unlock()
 
-	binLo, binHi, tilt := buildBandTables(cols)
+	curRate := SampleRate
+	binLo, binHi, tilt := buildBandTables(cols, curRate)
 	ring := make([]float64, FFTSize)
 	fftBuf := make([]complex128, FFTSize)
 	rawBands := make([]float64, cols)
@@ -180,184 +169,133 @@ func (a *AudioEngine) loop() {
 	agcPeak := 0.30
 	silentFrames := TargetFPS * 5
 
-	bytesPerChunk := ChunkFrames * Channels * 4
-	rawBuf := make([]byte, bytesPerChunk)
-
-	for {
-		select {
-		case <-a.stopCh:
+	streamDesktopAudio(a.stopCh, func(mono []float64, sampleRate int) {
+		if len(mono) == 0 {
 			return
-		default:
 		}
+		a.mu.Lock()
+		targetCols := a.cols
+		sens := a.sens
+		decaySpd := a.decaySpd
+		a.mu.Unlock()
 
-		curSink := defaultPulseSink()
-		monitor := "@DEFAULT_MONITOR@"
-		if curSink != "" {
-			monitor = curSink + ".monitor"
-		}
-
-		cmd := exec.Command(
-			"parecord",
-			"--device="+monitor,
-			"--raw",
-			"--format=float32le",
-			"--rate=48000",
-			"--channels=2",
-			"--latency-msec=30",
-		)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			time.Sleep(time.Second)
-			continue
-		}
-		if err := cmd.Start(); err != nil {
-			time.Sleep(time.Second)
-			continue
-		}
-
-		sinkCheck := 0
-		for {
-			if _, err := io.ReadFull(stdout, rawBuf); err != nil {
-				break
+		if targetCols != cols || sampleRate != curRate {
+			cols = targetCols
+			if sampleRate > 0 {
+				curRate = sampleRate
 			}
+			binLo, binHi, tilt = buildBandTables(cols, curRate)
+			rawBands = make([]float64, cols)
+			smoothed = make([]float64, cols)
+			bars = make([]float64, cols)
+			peaks = make([]float64, cols)
+			bassWave = make([]float64, cols)
+		}
 
-			sinkCheck++
-			if sinkCheck >= TargetFPS*3 {
-				sinkCheck = 0
-				if ns := defaultPulseSink(); ns != "" && ns != curSink {
-					break
+		var sumSq float64
+		for _, v := range mono {
+			sumSq += v * v
+		}
+		rms := math.Sqrt(sumSq / float64(len(mono)))
+
+		if len(mono) >= FFTSize {
+			copy(ring, mono[len(mono)-FFTSize:])
+		} else {
+			copy(ring[0:FFTSize-len(mono)], ring[len(mono):FFTSize])
+			copy(ring[FFTSize-len(mono):], mono)
+		}
+
+		if rms < 0.00022 {
+			silentFrames++
+		} else {
+			silentFrames = 0
+		}
+
+		for i := 0; i < FFTSize; i++ {
+			fftBuf[i] = complex(ring[i]*hann[i], 0)
+		}
+		fftInPlace(fftBuf)
+
+		normDiv := float64(FFTSize) * 0.25
+		for c := 0; c < cols; c++ {
+			mx := 0.0
+			for b := binLo[c]; b <= binHi[c]; b++ {
+				mag := cmplx.Abs(fftBuf[b]) / normDiv
+				if mag > mx {
+					mx = mag
 				}
 			}
+			rawBands[c] = mx * tilt[c]
+		}
 
-			a.mu.Lock()
-			targetCols := a.cols
-			sens := a.sens
-			decaySpd := a.decaySpd
-			a.mu.Unlock()
-
-			if targetCols != cols {
-				cols = targetCols
-				binLo, binHi, tilt = buildBandTables(cols)
-				rawBands = make([]float64, cols)
-				smoothed = make([]float64, cols)
-				bars = make([]float64, cols)
-				peaks = make([]float64, cols)
-				bassWave = make([]float64, cols)
-			}
-
-			var sumSq float64
-			copy(ring[0:FFTSize-ChunkFrames], ring[ChunkFrames:FFTSize])
-			base := FFTSize - ChunkFrames
-			for i := 0; i < ChunkFrames; i++ {
-				off := i * 8
-				l := math.Float32frombits(binary.LittleEndian.Uint32(rawBuf[off : off+4]))
-				r := math.Float32frombits(binary.LittleEndian.Uint32(rawBuf[off+4 : off+8]))
-				m := 0.5 * float64(l+r)
-				if math.IsNaN(m) || math.IsInf(m, 0) {
-					m = 0
-				}
-				ring[base+i] = m
-				sumSq += m * m
-			}
-			rms := math.Sqrt(sumSq / float64(ChunkFrames))
-
-			if rms < 0.00022 {
-				silentFrames++
+		for c := 0; c < cols; c++ {
+			if cols < 3 || c == 0 || c == cols-1 {
+				smoothed[c] = rawBands[c]
 			} else {
-				silentFrames = 0
+				smoothed[c] = 0.22*rawBands[c-1] + 0.56*rawBands[c] + 0.22*rawBands[c+1]
 			}
-
-			for i := 0; i < FFTSize; i++ {
-				fftBuf[i] = complex(ring[i]*hann[i], 0)
-			}
-			fftInPlace(fftBuf)
-
-			normDiv := float64(FFTSize) * 0.25
-			for c := 0; c < cols; c++ {
-				mx := 0.0
-				for b := binLo[c]; b <= binHi[c]; b++ {
-					mag := cmplx.Abs(fftBuf[b]) / normDiv
-					if mag > mx {
-						mx = mag
-					}
-				}
-				rawBands[c] = mx * tilt[c]
-			}
-
-			for c := 0; c < cols; c++ {
-				if cols < 3 || c == 0 || c == cols-1 {
-					smoothed[c] = rawBands[c]
-				} else {
-					smoothed[c] = 0.22*rawBands[c-1] + 0.56*rawBands[c] + 0.22*rawBands[c+1]
-				}
-			}
-
-			frameMax := 0.0
-			for c := 0; c < cols; c++ {
-				if smoothed[c] > frameMax {
-					frameMax = smoothed[c]
-				}
-			}
-			if frameMax > agcPeak {
-				agcPeak = 0.72*agcPeak + 0.28*frameMax
-			} else {
-				agcPeak = math.Max(0.004, 0.986*agcPeak+0.014*frameMax)
-			}
-
-			decayKeep := clampF(0.84-0.14*(decaySpd-1.0), 0.50, 0.94)
-			for c := 0; c < cols; c++ {
-				v := clampF((smoothed[c]/(agcPeak*1.08+1e-6))*sens, 0.0, 1.0)
-				if silentFrames > 4 {
-					v = 0
-				} else {
-					v = math.Pow(v, 0.82)
-				}
-				if v > bars[c] {
-					bars[c] = 0.28*bars[c] + 0.72*v
-				} else {
-					bars[c] = bars[c]*decayKeep + v*(1.0-decayKeep)
-				}
-				peaks[c] = math.Max(peaks[c]*(0.955-0.02*decaySpd)-0.010*decaySpd, bars[c])
-			}
-
-			bassE := 0.0
-			nBass := min(3, cols)
-			for i := 0; i < nBass; i++ {
-				bassE += bars[i]
-			}
-			bassE /= float64(max(1, nBass))
-
-			for c := cols - 1; c >= 1; c-- {
-				bassWave[c] = bassWave[c-1] * 0.86
-			}
-			if bassE > 0.48 {
-				bassWave[0] = bassE
-			} else {
-				bassWave[0] = bassE * 0.25
-			}
-
-			a.mu.Lock()
-			if len(a.snap.Bands) != cols {
-				a.snap.Bands = make([]float64, cols)
-				a.snap.Peaks = make([]float64, cols)
-				a.snap.BassWave = make([]float64, cols)
-			}
-			copy(a.snap.Bands, bars)
-			copy(a.snap.Peaks, peaks)
-			copy(a.snap.BassWave, bassWave)
-			a.snap.RMS = rms
-			a.snap.BassEnergy = bassE
-			a.snap.SilentSecs = float64(silentFrames) / float64(TargetFPS)
-			a.mu.Unlock()
 		}
 
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		time.Sleep(250 * time.Millisecond)
-	}
+		frameMax := 0.0
+		for c := 0; c < cols; c++ {
+			if smoothed[c] > frameMax {
+				frameMax = smoothed[c]
+			}
+		}
+		if frameMax > agcPeak {
+			agcPeak = 0.72*agcPeak + 0.28*frameMax
+		} else {
+			agcPeak = math.Max(0.004, 0.986*agcPeak+0.014*frameMax)
+		}
+
+		decayKeep := clampF(0.84-0.14*(decaySpd-1.0), 0.50, 0.94)
+		for c := 0; c < cols; c++ {
+			v := clampF((smoothed[c]/(agcPeak*1.08+1e-6))*sens, 0.0, 1.0)
+			if silentFrames > 4 {
+				v = 0
+			} else {
+				v = math.Pow(v, 0.82)
+			}
+			if v > bars[c] {
+				bars[c] = 0.28*bars[c] + 0.72*v
+			} else {
+				bars[c] = bars[c]*decayKeep + v*(1.0-decayKeep)
+			}
+			peaks[c] = math.Max(peaks[c]*(0.955-0.02*decaySpd)-0.010*decaySpd, bars[c])
+		}
+
+		bassE := 0.0
+		nBass := min(3, cols)
+		for i := 0; i < nBass; i++ {
+			bassE += bars[i]
+		}
+		bassE /= float64(max(1, nBass))
+
+		for c := cols - 1; c >= 1; c-- {
+			bassWave[c] = bassWave[c-1] * 0.86
+		}
+		if bassE > 0.48 {
+			bassWave[0] = bassE
+		} else {
+			bassWave[0] = bassE * 0.25
+		}
+
+		a.mu.Lock()
+		if len(a.snap.Bands) != cols {
+			a.snap.Bands = make([]float64, cols)
+			a.snap.Peaks = make([]float64, cols)
+			a.snap.BassWave = make([]float64, cols)
+		}
+		copy(a.snap.Bands, bars)
+		copy(a.snap.Peaks, peaks)
+		copy(a.snap.BassWave, bassWave)
+		a.snap.RMS = rms
+		a.snap.BassEnergy = bassE
+		a.snap.SilentSecs = float64(silentFrames) / float64(TargetFPS)
+		a.mu.Unlock()
+	})
 }
 
-// SystemTelemetry supports NVIDIA (nvidia-smi), AMD Radeon (amdgpu sysfs), and Intel/CPU thermal fallback.
 type TelemetrySnapshot struct {
 	CPUPct  float64 `json:"cpu_pct"`
 	RAMPct  float64 `json:"ram_pct"`
@@ -383,158 +321,17 @@ func (t *TelemetryEngine) Snapshot() TelemetrySnapshot {
 	return t.snap
 }
 
-func readCPUIdleTotal() (uint64, uint64) {
-	data, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return 0, 0
-	}
-	line, _, _ := strings.Cut(string(data), "\n")
-	fields := strings.Fields(line)
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return 0, 0
-	}
-	var total, idle uint64
-	for i, f := range fields[1:] {
-		v, _ := strconv.ParseUint(f, 10, 64)
-		total += v
-		if i == 3 || i == 4 {
-			idle += v
-		}
-	}
-	return idle, total
-}
-
-func readRAMPct() float64 {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-	var memTotal, memAvail float64
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "MemTotal:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				memTotal, _ = strconv.ParseFloat(fields[1], 64)
-			}
-		} else if strings.HasPrefix(line, "MemAvailable:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				memAvail, _ = strconv.ParseFloat(fields[1], 64)
-			}
-		}
-	}
-	if memTotal <= 0 {
-		return 0
-	}
-	return clampF(((memTotal-memAvail)/memTotal)*100.0, 0, 100)
-}
-
-func readSysfsGPU() (temp float64, load float64, kind string, ok bool) {
-	cards, _ := filepath.Glob("/sys/class/drm/card[0-9]/device")
-	for _, dev := range cards {
-		var tVal, lVal float64
-		hasT := false
-		hwmons, _ := filepath.Glob(filepath.Join(dev, "hwmon/hwmon*/temp1_input"))
-		for _, tf := range hwmons {
-			if b, err := os.ReadFile(tf); err == nil {
-				if milli, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil && milli > 0 {
-					tVal = milli / 1000.0
-					hasT = true
-					break
-				}
-			}
-		}
-		if b, err := os.ReadFile(filepath.Join(dev, "gpu_busy_percent")); err == nil {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil {
-				lVal = v
-			}
-		}
-		if hasT {
-			return tVal, lVal, "GPU", true
-		}
-	}
-	// Fallback to CPU package thermal zone on laptops/mini-PCs without discrete GPU sensors
-	zones, _ := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
-	for _, zf := range zones {
-		if b, err := os.ReadFile(zf); err == nil {
-			if milli, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil && milli >= 20000 {
-				return milli / 1000.0, 0, "TEMP", true
-			}
-		}
-	}
-	return 40, 0, "GPU", false
-}
-
 func (t *TelemetryEngine) loop() {
-	prevIdle, prevTotal := readCPUIdleTotal()
-	hasNvidiaSmi := false
-	if _, err := exec.LookPath("nvidia-smi"); err == nil {
-		hasNvidiaSmi = true
-	}
-
-	tick := 0
-	var gpuTemp, gpuPct float64 = 40, 0
-	gpuKind := "GPU"
-
+	var st platformTelemetryState
 	for {
 		time.Sleep(1 * time.Second)
-		idle, total := readCPUIdleTotal()
-		cpuPct := 0.0
-		if total > prevTotal {
-			cpuPct = clampF((1.0-float64(idle-prevIdle)/float64(total-prevTotal))*100.0, 0, 100)
-		}
-		prevIdle, prevTotal = idle, total
-		ramPct := readRAMPct()
-
-		if tick%2 == 0 {
-			gotNV := false
-			if hasNvidiaSmi {
-				out, err := exec.Command("nvidia-smi", "--query-gpu=temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits").Output()
-				if err == nil {
-					firstLine, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-					parts := strings.Split(firstLine, ",")
-					if len(parts) >= 2 {
-						if v, e := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); e == nil {
-							gpuTemp = v
-							gotNV = true
-						}
-						if v, e := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); e == nil {
-							gpuPct = v
-						}
-						gpuKind = "GPU"
-					}
-				}
-			}
-			if !gotNV {
-				if st, sl, sk, ok := readSysfsGPU(); ok {
-					gpuTemp = st
-					if sk == "TEMP" {
-						gpuPct = cpuPct
-					} else {
-						gpuPct = sl
-					}
-					gpuKind = sk
-				}
-			}
-		}
-		tick++
-
+		snap := pollSystemTelemetry(&st)
 		t.mu.Lock()
-		t.snap = TelemetrySnapshot{
-			CPUPct:  cpuPct,
-			RAMPct:  ramPct,
-			GPUTemp: gpuTemp,
-			GPUPct:  gpuPct,
-			GPUKind: gpuKind,
-		}
+		t.snap = snap
 		t.mu.Unlock()
 	}
 }
 
-// AmbilightSampler supports wlroots/Wayland via grim and X11 fallback via ffmpeg x11grab.
 type AmbilightSampler struct {
 	mu     sync.Mutex
 	active bool
@@ -652,34 +449,6 @@ func parsePPMGrid(ppm []byte, rows, cols int) ([][]RGB, bool) {
 	return res, true
 }
 
-func captureScreenPPM() ([]byte, error) {
-	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if _, err := exec.LookPath("grim"); err == nil {
-			var out bytes.Buffer
-			cmd := exec.Command("grim", "-s", "0.04", "-t", "ppm", "-")
-			cmd.Stdout = &out
-			if err := cmd.Run(); err == nil {
-				return out.Bytes(), nil
-			}
-		}
-	}
-	if disp := os.Getenv("DISPLAY"); disp != "" {
-		if _, err := exec.LookPath("ffmpeg"); err == nil {
-			var out bytes.Buffer
-			cmd := exec.Command(
-				"ffmpeg", "-loglevel", "quiet",
-				"-f", "x11grab", "-frames:v", "1", "-i", disp,
-				"-vf", "scale=64:36", "-f", "image2pipe", "-vcodec", "ppm", "-",
-			)
-			cmd.Stdout = &out
-			if err := cmd.Run(); err == nil {
-				return out.Bytes(), nil
-			}
-		}
-	}
-	return nil, os.ErrNotExist
-}
-
 func (as *AmbilightSampler) loop() {
 	for {
 		as.mu.Lock()
@@ -690,18 +459,16 @@ func (as *AmbilightSampler) loop() {
 			time.Sleep(250 * time.Millisecond)
 			continue
 		}
-		if ppm, err := captureScreenPPM(); err == nil {
-			if sample, ok := parsePPMGrid(ppm, rows, cols); ok {
-				as.mu.Lock()
-				if len(as.grid) == rows && (rows == 0 || len(as.grid[0]) == cols) {
-					for r := 0; r < rows; r++ {
-						for c := 0; c < cols; c++ {
-							as.grid[r][c] = lerpRGB(as.grid[r][c], sample[r][c], 0.42)
-						}
+		if sample, ok := captureScreenGrid(rows, cols); ok {
+			as.mu.Lock()
+			if len(as.grid) == rows && (rows == 0 || len(as.grid[0]) == cols) {
+				for r := 0; r < rows; r++ {
+					for c := 0; c < cols; c++ {
+						as.grid[r][c] = lerpRGB(as.grid[r][c], sample[r][c], 0.42)
 					}
 				}
-				as.mu.Unlock()
 			}
+			as.mu.Unlock()
 		}
 		time.Sleep(60 * time.Millisecond)
 	}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"time"
 )
 
@@ -30,13 +29,9 @@ func ensureDaemonRunning(baseURL, orgbAddr, listenAddr string) {
 	if daemonAlive(baseURL) {
 		return
 	}
-	_ = exec.Command("systemctl", "--user", "start", "openrgb.service").Run()
-	if err := exec.Command("systemctl", "--user", "start", "keywave-studio.service").Run(); err != nil {
-		exe, _ := os.Executable()
-		cmd := exec.Command(exe, "--daemon", "--openrgb", orgbAddr, "--listen", listenAddr)
-		_ = cmd.Start()
-	}
-	for i := 0; i < 25; i++ {
+	exe, _ := os.Executable()
+	startPlatformServices(exe, orgbAddr, listenAddr)
+	for i := 0; i < 30; i++ {
 		if daemonAlive(baseURL) {
 			return
 		}
@@ -57,7 +52,8 @@ func postJSON(baseURL, path string, payload any) error {
 
 func main() {
 	daemonFlag := flag.Bool("daemon", false, "Run headless RGB DSP & HTTP engine")
-	cycleFlag := flag.Bool("cycle", false, "Cycle to the next lighting mode (with desktop notification)")
+	stopFlag := flag.Bool("stop", false, "Stop the running background daemon")
+	cycleFlag := flag.Bool("cycle", false, "Cycle to the next lighting mode")
 	deviceFlag := flag.String("device", "", "Select target OpenRGB keyboard name")
 	modeFlag := flag.String("mode", "", "Set lighting mode (music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
 	paletteFlag := flag.String("palette", "", "Set palette (sunset-twilight, cyberpunk, aurora, baldurs-gate, synthwave, cachy-emerald)")
@@ -76,6 +72,13 @@ func main() {
 	}
 
 	baseURL := "http://" + *listenAddr
+	if *stopFlag {
+		if daemonAlive(baseURL) {
+			_ = postJSON(baseURL, "/api/quit", map[string]any{})
+		}
+		return
+	}
+
 	ensureDaemonRunning(baseURL, *orgbAddr, *listenAddr)
 
 	if *cycleFlag {
