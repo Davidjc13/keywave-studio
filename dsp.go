@@ -20,6 +20,7 @@ type AudioSnapshot struct {
 	Bands      []float64
 	Peaks      []float64
 	BassWave   []float64
+	Wave       []float64
 	RMS        float64
 	BassEnergy float64
 	SilentSecs float64
@@ -47,6 +48,7 @@ func NewAudioEngine(cols int) *AudioEngine {
 			Bands:      make([]float64, cols),
 			Peaks:      make([]float64, cols),
 			BassWave:   make([]float64, cols),
+			Wave:       make([]float64, cols),
 			SilentSecs: 10.0,
 		},
 	}
@@ -64,6 +66,7 @@ func (a *AudioEngine) SetColumns(cols int) {
 		a.snap.Bands = make([]float64, cols)
 		a.snap.Peaks = make([]float64, cols)
 		a.snap.BassWave = make([]float64, cols)
+		a.snap.Wave = make([]float64, cols)
 	}
 	a.mu.Unlock()
 }
@@ -82,6 +85,7 @@ func (a *AudioEngine) Snapshot() AudioSnapshot {
 		Bands:      append([]float64(nil), a.snap.Bands...),
 		Peaks:      append([]float64(nil), a.snap.Peaks...),
 		BassWave:   append([]float64(nil), a.snap.BassWave...),
+		Wave:       append([]float64(nil), a.snap.Wave...),
 		RMS:        a.snap.RMS,
 		BassEnergy: a.snap.BassEnergy,
 		SilentSecs: a.snap.SilentSecs,
@@ -166,7 +170,11 @@ func (a *AudioEngine) loop() {
 	bars := make([]float64, cols)
 	peaks := make([]float64, cols)
 	bassWave := make([]float64, cols)
+	rawWave := make([]float64, cols)
+	smoothWave := make([]float64, cols)
+	wave := make([]float64, cols)
 	agcPeak := 0.30
+	waveAgcPeak := 0.18
 	silentFrames := TargetFPS * 5
 
 	streamDesktopAudio(a.stopCh, func(mono []float64, sampleRate int) {
@@ -190,6 +198,9 @@ func (a *AudioEngine) loop() {
 			bars = make([]float64, cols)
 			peaks = make([]float64, cols)
 			bassWave = make([]float64, cols)
+			rawWave = make([]float64, cols)
+			smoothWave = make([]float64, cols)
+			wave = make([]float64, cols)
 		}
 
 		var sumSq float64
@@ -280,15 +291,80 @@ func (a *AudioEngine) loop() {
 			bassWave[0] = bassE * 0.25
 		}
 
+		// Trigger-stabilized time-domain oscilloscope trace (~13.3 ms window)
+		span := curRate / 75
+		if span < 256 {
+			span = 256
+		} else if span > FFTSize/2 {
+			span = FFTSize / 2
+		}
+		trigIdx := FFTSize - span
+		searchStart := max(2, FFTSize-span*2)
+		searchEnd := FFTSize - span - 2
+		bestSlope := 0.0
+		for i := searchStart; i < searchEnd; i++ {
+			prev := ring[i-2] + ring[i-1]
+			curr := ring[i] + ring[i+1]
+			if prev <= 0 && curr > 0 {
+				slope := curr - prev
+				if slope > bestSlope {
+					bestSlope = slope
+					trigIdx = i
+				}
+			}
+		}
+
+		waveFrameMax := 0.0
+		for c := 0; c < cols; c++ {
+			s0 := trigIdx + (c*span)/cols
+			s1 := trigIdx + ((c+1)*span)/cols
+			if s1 <= s0 {
+				s1 = min(FFTSize, s0+1)
+			}
+			sum := 0.0
+			for s := s0; s < s1; s++ {
+				sum += ring[s]
+			}
+			v := sum / float64(max(1, s1-s0))
+			rawWave[c] = v
+			if av := math.Abs(v); av > waveFrameMax {
+				waveFrameMax = av
+			}
+		}
+		for c := 0; c < cols; c++ {
+			if cols < 3 || c == 0 || c == cols-1 {
+				smoothWave[c] = rawWave[c]
+			} else {
+				smoothWave[c] = 0.20*rawWave[c-1] + 0.60*rawWave[c] + 0.20*rawWave[c+1]
+			}
+		}
+		if waveFrameMax > waveAgcPeak {
+			waveAgcPeak = 0.68*waveAgcPeak + 0.32*waveFrameMax
+		} else {
+			waveAgcPeak = math.Max(0.006, 0.985*waveAgcPeak+0.015*waveFrameMax)
+		}
+		waveAlpha := clampF(0.58+0.16*(decaySpd-1.0), 0.30, 0.85)
+		for c := 0; c < cols; c++ {
+			target := 0.0
+			if silentFrames <= 4 {
+				target = clampF((smoothWave[c]/(waveAgcPeak*1.05+1e-6))*sens, -1.0, 1.0)
+			}
+			wave[c] = wave[c]*(1.0-waveAlpha) + target*waveAlpha
+		}
+
 		a.mu.Lock()
 		if len(a.snap.Bands) != cols {
 			a.snap.Bands = make([]float64, cols)
 			a.snap.Peaks = make([]float64, cols)
 			a.snap.BassWave = make([]float64, cols)
 		}
+		if len(a.snap.Wave) != cols {
+			a.snap.Wave = make([]float64, cols)
+		}
 		copy(a.snap.Bands, bars)
 		copy(a.snap.Peaks, peaks)
 		copy(a.snap.BassWave, bassWave)
+		copy(a.snap.Wave, wave)
 		a.snap.RMS = rms
 		a.snap.BassEnergy = bassE
 		a.snap.SilentSecs = float64(silentFrames) / float64(TargetFPS)

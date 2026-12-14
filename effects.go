@@ -70,55 +70,85 @@ var BuiltinPalettes = []PaletteDef{
 	},
 }
 
+type GamePreset struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	UseCustomBg bool              `json:"use_custom_bg"`
+	BgHex       string            `json:"bg_hex,omitempty"`
+	Keys        map[int]string    `json:"keys"`
+	KeyLabels   map[string]string `json:"key_labels,omitempty"`
+}
+
 type SavedPreset struct {
-	Name        string         `json:"name"`
-	Mode        string         `json:"mode"`
-	Palette     string         `json:"palette"`
-	Primary     string         `json:"primary"`
-	Secondary   string         `json:"secondary"`
-	Accent      string         `json:"accent"`
-	Brightness  float64        `json:"brightness"`
-	Speed       float64        `json:"speed"`
-	Sensitivity float64        `json:"sensitivity"`
-	BgDim       float64        `json:"bg_dim"`
-	CustomKeys  map[int]string `json:"custom_keys,omitempty"`
+	Name          string         `json:"name"`
+	Mode          string         `json:"mode"`
+	Palette       string         `json:"palette"`
+	Primary       string         `json:"primary"`
+	Secondary     string         `json:"secondary"`
+	Accent        string         `json:"accent"`
+	WaveStyle     string         `json:"wave_style,omitempty"`
+	WaveColorMode string         `json:"wave_color_mode,omitempty"`
+	WaveLineHex   string         `json:"wave_line_hex,omitempty"`
+	WaveBgHex     string         `json:"wave_bg_hex,omitempty"`
+	CustomUseBg   bool           `json:"custom_use_bg,omitempty"`
+	CustomBgHex   string         `json:"custom_bg_hex,omitempty"`
+	Brightness    float64        `json:"brightness"`
+	Speed         float64        `json:"speed"`
+	Sensitivity   float64        `json:"sensitivity"`
+	BgDim         float64        `json:"bg_dim"`
+	CustomKeys    map[int]string `json:"custom_keys,omitempty"`
 }
 
 type StudioConfig struct {
-	DeviceName  string         `json:"device_name"` // Empty = auto-select first keyboard
-	Mode        string         `json:"mode"`        // music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static
-	Palette     string         `json:"palette"`
-	Primary     string         `json:"primary"`
-	Secondary   string         `json:"secondary"`
-	Accent      string         `json:"accent"`
-	RestingHex  string         `json:"resting_hex"`
-	Brightness  float64        `json:"brightness"`
-	Speed       float64        `json:"speed"`
-	Sensitivity float64        `json:"sensitivity"`
-	BgDim       float64        `json:"bg_dim"`
-	IdleStandby bool           `json:"idle_standby"`
-	AuraSync    bool           `json:"aura_sync"` // Syncs any secondary RGB devices (motherboard, mouse, strips, mat)
-	CustomKeys  map[int]string `json:"custom_keys"`
-	Presets     []SavedPreset  `json:"presets"`
+	DeviceName       string         `json:"device_name"` // Empty = auto-select first keyboard
+	Mode             string         `json:"mode"`        // music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static
+	Palette          string         `json:"palette"`
+	Primary          string         `json:"primary"`
+	Secondary        string         `json:"secondary"`
+	Accent           string         `json:"accent"`
+	RestingHex       string         `json:"resting_hex"`
+	WaveStyle        string         `json:"wave_style"`      // area, line, osc
+	WaveColorMode    string         `json:"wave_color_mode"` // palette, custom
+	WaveLineHex      string         `json:"wave_line_hex"`
+	WaveBgHex        string         `json:"wave_bg_hex"`
+	CustomUseBg      bool           `json:"custom_use_bg"`
+	CustomBgHex      string         `json:"custom_bg_hex"`
+	ActiveGamePreset string         `json:"active_game_preset,omitempty"`
+	Brightness       float64        `json:"brightness"`
+	Speed            float64        `json:"speed"`
+	Sensitivity      float64        `json:"sensitivity"`
+	BgDim            float64        `json:"bg_dim"`
+	IdleStandby      bool           `json:"idle_standby"`
+	AuraSync         bool           `json:"aura_sync"` // Syncs any secondary RGB devices (motherboard, mouse, strips, mat)
+	CustomKeys       map[int]string `json:"custom_keys"`
+	GamePresets      []GamePreset   `json:"game_presets"`
+	Presets          []SavedPreset  `json:"presets"`
 }
 
 func DefaultConfig() StudioConfig {
 	return StudioConfig{
-		DeviceName:  "",
-		Mode:        "music",
-		Palette:     "sunset-twilight",
-		Primary:     "#7C3AED",
-		Secondary:   "#F43F5E",
-		Accent:      "#F5A93B",
-		RestingHex:  "#F5A93B",
-		Brightness:  100,
-		Speed:       100,
-		Sensitivity: 110,
-		BgDim:       22,
-		IdleStandby: true,
-		AuraSync:    false,
-		CustomKeys:  map[int]string{},
-		Presets:     []SavedPreset{},
+		DeviceName:    "",
+		Mode:          "music",
+		Palette:       "sunset-twilight",
+		Primary:       "#7C3AED",
+		Secondary:     "#F43F5E",
+		Accent:        "#F5A93B",
+		RestingHex:    "#F5A93B",
+		WaveStyle:     "area",
+		WaveColorMode: "palette",
+		WaveLineHex:   "#38BDF8",
+		WaveBgHex:     "#000000",
+		CustomUseBg:   false,
+		CustomBgHex:   "#000000",
+		Brightness:    100,
+		Speed:         100,
+		Sensitivity:   110,
+		BgDim:         22,
+		IdleStandby:   true,
+		AuraSync:      false,
+		CustomKeys:    map[int]string{},
+		GamePresets:   []GamePreset{},
+		Presets:       []SavedPreset{},
 	}
 }
 
@@ -141,6 +171,37 @@ func configFilePath() string {
 	return primary
 }
 
+func normalizeConfig(cfg *StudioConfig) {
+	switch cfg.WaveStyle {
+	case "area", "line", "osc":
+	default:
+		cfg.WaveStyle = "area"
+	}
+	switch cfg.WaveColorMode {
+	case "palette", "custom":
+	default:
+		cfg.WaveColorMode = "palette"
+	}
+	if !strings.HasPrefix(cfg.WaveLineHex, "#") || len(cfg.WaveLineHex) != 7 {
+		cfg.WaveLineHex = "#38BDF8"
+	}
+	if !strings.HasPrefix(cfg.WaveBgHex, "#") || len(cfg.WaveBgHex) != 7 {
+		cfg.WaveBgHex = "#000000"
+	}
+	if !strings.HasPrefix(cfg.CustomBgHex, "#") || len(cfg.CustomBgHex) != 7 {
+		cfg.CustomBgHex = "#000000"
+	}
+	if cfg.CustomKeys == nil {
+		cfg.CustomKeys = map[int]string{}
+	}
+	if cfg.GamePresets == nil {
+		cfg.GamePresets = []GamePreset{}
+	}
+	if cfg.Presets == nil {
+		cfg.Presets = []SavedPreset{}
+	}
+}
+
 func LoadConfig() StudioConfig {
 	cfg := DefaultConfig()
 	data, err := os.ReadFile(configFilePath())
@@ -148,12 +209,7 @@ func LoadConfig() StudioConfig {
 		return cfg
 	}
 	_ = json.Unmarshal(data, &cfg)
-	if cfg.CustomKeys == nil {
-		cfg.CustomKeys = map[int]string{}
-	}
-	if cfg.Presets == nil {
-		cfg.Presets = []SavedPreset{}
-	}
+	normalizeConfig(&cfg)
 	return cfg
 }
 
@@ -450,7 +506,11 @@ func (er *EffectRenderer) RenderFrame(
 		return leds, syncCol, false
 
 	case "custom":
-		base := scaleRGB(bgCol, bright)
+		baseSrc := bgCol
+		if cfg.CustomUseBg {
+			baseSrc = parseHex(cfg.CustomBgHex, RGB{})
+		}
+		base := scaleRGB(baseSrc, bright)
 		for i := range leds {
 			leds[i] = base
 		}
@@ -462,7 +522,7 @@ func (er *EffectRenderer) RenderFrame(
 		syncCol = scaleRGB(cAcc, bright)
 		return leds, syncCol, false
 
-	default: // "music" — Universal N-Column × M-Row Spectrum Wave
+	default: // "music" — Universal N-Column × M-Row Audio Wave (Area, Spectrum Line, Oscilloscope)
 		if cfg.IdleStandby && audio.SilentSecs > 1.8 {
 			er.idleBlend = math.Min(1.0, er.idleBlend+0.07)
 		} else {
@@ -477,28 +537,135 @@ func (er *EffectRenderer) RenderFrame(
 			return leds, rest, true
 		}
 
-		// Single-row / single-zone boards pulse intensity & color directly with music bands
+		useCustomColors := cfg.WaveColorMode == "custom"
+		cLine := parseHex(cfg.WaveLineHex, cAcc)
+		musicBg := bgCol
+		if useCustomColors || cfg.WaveStyle == "line" || cfg.WaveStyle == "osc" {
+			musicBg = parseHex(cfg.WaveBgHex, bgCol)
+		}
+
+		// Single-row / single-zone boards pulse intensity & color directly with audio
 		if rows == 1 {
 			for _, cell := range kb.Cells {
 				lvl := audio.BassEnergy
-				if cell.Col < len(audio.Bands) {
+				if cfg.WaveStyle == "osc" {
+					if cell.Col < len(audio.Wave) {
+						lvl = math.Abs(audio.Wave[cell.Col])
+					}
+				} else if cell.Col < len(audio.Bands) {
 					lvl = audio.Bands[cell.Col]
 				}
-				c := lerpRGB(bgCol, gradient3(cPri, cSec, cAcc, lvl), clampF(lvl*1.15, 0, 1))
+				fg := gradient3(cPri, cSec, cAcc, lvl)
+				if useCustomColors {
+					fg = cLine
+				}
+				c := lerpRGB(musicBg, fg, clampF(lvl*1.15, 0, 1))
 				if er.idleBlend > 0.001 {
 					c = lerpRGB(c, cRest, er.idleBlend)
 				}
 				leds[cell.LED] = scaleRGB(c, bright)
 			}
-			syncCol = scaleRGB(gradient3(cPri, cSec, cAcc, clampF(audio.BassEnergy, 0, 1)), bright)
+			baseSync := gradient3(cPri, cSec, cAcc, clampF(audio.BassEnergy, 0, 1))
+			if useCustomColors {
+				baseSync = cLine
+			}
+			syncCol = scaleRGB(baseSync, bright*clampF(0.35+audio.BassEnergy*0.85, 0.25, 1.0))
+			return leds, syncCol, false
+		}
+
+		for i := range leds {
+			leds[i] = scaleRGB(musicBg, bright)
+		}
+
+		if cfg.WaveStyle == "line" || cfg.WaveStyle == "osc" {
+			yCol := make([]float64, cols)
+			maxRowF := float64(rows - 1)
+			midRow := maxRowF * 0.5
+			for c := 0; c < cols; c++ {
+				if cfg.WaveStyle == "osc" {
+					w := 0.0
+					if c < len(audio.Wave) {
+						w = clampF(audio.Wave[c], -1.0, 1.0)
+					}
+					yCol[c] = midRow + w*midRow
+				} else {
+					b := 0.0
+					if c < len(audio.Bands) {
+						b = clampF(audio.Bands[c], 0.0, 1.0)
+					}
+					yCol[c] = b * maxRowF
+				}
+			}
+
+			segLo := make([]float64, cols)
+			segHi := make([]float64, cols)
+			for c := 0; c < cols; c++ {
+				y := yCol[c]
+				yL, yR := y, y
+				if c > 0 {
+					yL = 0.5 * (yCol[c-1] + y)
+				}
+				if c+1 < cols {
+					yR = 0.5 * (y + yCol[c+1])
+				}
+				segLo[c] = math.Min(y, math.Min(yL, yR))
+				segHi[c] = math.Max(y, math.Max(yL, yR))
+			}
+
+			const lineRadius = 0.92
+			for _, cell := range kb.Cells {
+				rowFromBottom := float64((rows - 1) - cell.Row)
+				minDist := 999.0
+				spans := cell.Span
+				if len(spans) == 0 {
+					spans = []int{cell.Col}
+				}
+				for _, sc := range spans {
+					if sc < 0 || sc >= cols {
+						continue
+					}
+					var d float64
+					if rowFromBottom < segLo[sc] {
+						d = segLo[sc] - rowFromBottom
+					} else if rowFromBottom > segHi[sc] {
+						d = rowFromBottom - segHi[sc]
+					}
+					if d < minDist {
+						minDist = d
+					}
+				}
+
+				c := musicBg
+				if minDist < lineRadius {
+					t := (lineRadius - minDist) / lineRadius
+					intensity := math.Sin(t * math.Pi * 0.5)
+					fg := cLine
+					if !useCustomColors {
+						colRatio := float64(cell.Col) / float64(max(1, cols-1))
+						rowRatio := rowFromBottom / float64(max(1, rows-1))
+						fg = gradient3(cPri, cSec, cAcc, clampF(0.45*colRatio+0.55*rowRatio, 0, 1))
+					}
+					c = lerpRGB(musicBg, fg, intensity)
+				}
+				if er.idleBlend > 0.001 {
+					c = lerpRGB(c, cRest, er.idleBlend)
+				}
+				leds[cell.LED] = scaleRGB(c, bright)
+			}
+
+			bassPulse := clampF(0.35+audio.BassEnergy*0.85, 0.25, 1.0)
+			baseSync := gradient3(cPri, cSec, cAcc, clampF(audio.BassEnergy, 0, 1))
+			if useCustomColors {
+				baseSync = cLine
+			}
+			syncCol = scaleRGB(baseSync, bright*bassPulse)
+			if er.idleBlend > 0.001 {
+				syncCol = lerpRGB(syncCol, scaleRGB(cRest, bright), er.idleBlend)
+			}
 			return leds, syncCol, false
 		}
 
 		peakCap := RGB{253, 230, 138}
-		for i := range leds {
-			leds[i] = scaleRGB(bgCol, bright)
-		}
-
 		for _, cell := range kb.Cells {
 			lvl := 0.0
 			pk := 0.0
@@ -518,24 +685,29 @@ func (er *EffectRenderer) RenderFrame(
 			rowFromBottom := float64((rows - 1) - cell.Row)
 			rowRatio := float64((rows-1)-cell.Row) / float64(max(1, rows-1))
 			barColor := gradient3(cPri, cSec, cAcc, rowRatio)
+			if useCustomColors {
+				barColor = cLine
+			}
 
 			var c RGB
 			if lvl >= rowFromBottom+1.0 {
 				c = barColor
 			} else if lvl > rowFromBottom {
-				c = lerpRGB(bgCol, barColor, lvl-rowFromBottom)
+				c = lerpRGB(musicBg, barColor, lvl-rowFromBottom)
 			} else {
-				c = bgCol
+				c = musicBg
 			}
 
-			pkRow := (rows - 1) - min(rows-1, int(math.Round(pk-0.45)))
-			if pk > 0.85 && cell.Row == pkRow && lvl < rowFromBottom+0.55 {
-				c = lerpRGB(c, peakCap, 0.85)
-			}
+			if !useCustomColors {
+				pkRow := (rows - 1) - min(rows-1, int(math.Round(pk-0.45)))
+				if pk > 0.85 && cell.Row == pkRow && lvl < rowFromBottom+0.55 {
+					c = lerpRGB(c, peakCap, 0.85)
+				}
 
-			if cell.Row == rows-1 && cell.Col < len(audio.BassWave) && audio.BassWave[cell.Col] > 0.35 {
-				shock := math.Min(0.78, (audio.BassWave[cell.Col]-0.35)*1.25)
-				c = lerpRGB(c, cSec, shock)
+				if cell.Row == rows-1 && cell.Col < len(audio.BassWave) && audio.BassWave[cell.Col] > 0.35 {
+					shock := math.Min(0.78, (audio.BassWave[cell.Col]-0.35)*1.25)
+					c = lerpRGB(c, cSec, shock)
+				}
 			}
 
 			if er.idleBlend > 0.001 {
@@ -545,7 +717,11 @@ func (er *EffectRenderer) RenderFrame(
 		}
 
 		bassPulse := clampF(0.35+audio.BassEnergy*0.85, 0.25, 1.0)
-		syncCol = scaleRGB(gradient3(cPri, cSec, cAcc, clampF(audio.BassEnergy, 0, 1)), bright*bassPulse)
+		baseSync := gradient3(cPri, cSec, cAcc, clampF(audio.BassEnergy, 0, 1))
+		if useCustomColors {
+			baseSync = cLine
+		}
+		syncCol = scaleRGB(baseSync, bright*bassPulse)
 		if er.idleBlend > 0.001 {
 			syncCol = lerpRGB(syncCol, scaleRGB(cRest, bright), er.idleBlend)
 		}

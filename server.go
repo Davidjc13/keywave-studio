@@ -71,6 +71,7 @@ func (d *StudioDaemon) Run() error {
 	mux.HandleFunc("/api/state", d.handleState)
 	mux.HandleFunc("/api/config", d.handleConfig)
 	mux.HandleFunc("/api/paint", d.handlePaint)
+	mux.HandleFunc("/api/game-preset", d.handleGamePreset)
 	mux.HandleFunc("/api/preset", d.handlePreset)
 	mux.HandleFunc("/api/cycle", d.handleCycle)
 	mux.HandleFunc("/api/quit", d.handleQuit)
@@ -235,8 +236,32 @@ func (d *StudioDaemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 		d.cfg.Accent = v
 		d.cfg.Palette = "custom"
 	}
-	if v, ok := patch["resting_hex"].(string); ok && strings.HasPrefix(v, "#") {
+	if v, ok := patch["resting_hex"].(string); ok && strings.HasPrefix(v, "#") && len(v) == 7 {
 		d.cfg.RestingHex = v
+	}
+	if v, ok := patch["wave_style"].(string); ok {
+		switch v {
+		case "area", "line", "osc":
+			d.cfg.WaveStyle = v
+		}
+	}
+	if v, ok := patch["wave_color_mode"].(string); ok {
+		switch v {
+		case "palette", "custom":
+			d.cfg.WaveColorMode = v
+		}
+	}
+	if v, ok := patch["wave_line_hex"].(string); ok && strings.HasPrefix(v, "#") && len(v) == 7 {
+		d.cfg.WaveLineHex = v
+	}
+	if v, ok := patch["wave_bg_hex"].(string); ok && strings.HasPrefix(v, "#") && len(v) == 7 {
+		d.cfg.WaveBgHex = v
+	}
+	if v, ok := patch["custom_use_bg"].(bool); ok {
+		d.cfg.CustomUseBg = v
+	}
+	if v, ok := patch["custom_bg_hex"].(string); ok && strings.HasPrefix(v, "#") && len(v) == 7 {
+		d.cfg.CustomBgHex = v
 	}
 	if v, ok := patch["brightness"].(float64); ok {
 		d.cfg.Brightness = clampF(v, 0, 100)
@@ -301,6 +326,11 @@ func (d *StudioDaemon) handlePaint(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Template != "" {
 		d.applyKeyTemplateLocked(req.Template, kb)
+		if req.Template == "fps" || req.Template == "bg3" || req.Template == "coder" {
+			d.cfg.ActiveGamePreset = "tpl:" + req.Template
+		} else {
+			d.cfg.ActiveGamePreset = ""
+		}
 	} else {
 		for _, id := range req.LEDs {
 			if req.Color == "" || req.Color == "erase" {
@@ -309,6 +339,7 @@ func (d *StudioDaemon) handlePaint(w http.ResponseWriter, r *http.Request) {
 				d.cfg.CustomKeys[id] = req.Color
 			}
 		}
+		d.cfg.ActiveGamePreset = ""
 	}
 	d.cfg.Mode = "custom"
 	d.saveDirty = true
@@ -354,6 +385,151 @@ func (d *StudioDaemon) applyKeyTemplateLocked(tpl string, kb KeyboardInfo) {
 	}
 }
 
+func slugifyPresetID(name string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "game-preset"
+	}
+	return res
+}
+
+func (d *StudioDaemon) handleGamePreset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		Name   string `json:"name"`
+		ID     string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	kb := d.orgb.Info()
+	name := strings.TrimSpace(req.Name)
+	id := strings.TrimSpace(req.ID)
+
+	d.mu.Lock()
+	switch req.Action {
+	case "save":
+		if name != "" {
+			keys := map[int]string{}
+			for k, v := range d.cfg.CustomKeys {
+				keys[k] = v
+			}
+			labels := map[string]string{}
+			for _, cell := range kb.Cells {
+				if col, ok := d.cfg.CustomKeys[cell.LED]; ok && cell.Label != "" {
+					labels[cell.Label] = col
+				}
+			}
+			pid := slugifyPresetID(name)
+			gp := GamePreset{
+				ID:          pid,
+				Name:        name,
+				UseCustomBg: d.cfg.CustomUseBg,
+				BgHex:       d.cfg.CustomBgHex,
+				Keys:        keys,
+				KeyLabels:   labels,
+			}
+			replaced := false
+			for i := range d.cfg.GamePresets {
+				if d.cfg.GamePresets[i].ID == pid || strings.EqualFold(d.cfg.GamePresets[i].Name, name) {
+					d.cfg.GamePresets[i] = gp
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				d.cfg.GamePresets = append(d.cfg.GamePresets, gp)
+			}
+			d.cfg.Mode = "custom"
+			d.cfg.ActiveGamePreset = gp.ID
+			d.saveDirty = true
+		}
+
+	case "load":
+		target := id
+		if target == "" {
+			target = name
+		}
+		tplCheck := strings.TrimPrefix(strings.ToLower(target), "tpl:")
+		if tplCheck == "fps" || tplCheck == "bg3" || tplCheck == "coder" {
+			d.applyKeyTemplateLocked(tplCheck, kb)
+			d.cfg.Mode = "custom"
+			d.cfg.ActiveGamePreset = "tpl:" + tplCheck
+			d.saveDirty = true
+		} else {
+			for _, gp := range d.cfg.GamePresets {
+				if (id != "" && gp.ID == id) || (name != "" && (strings.EqualFold(gp.Name, name) || gp.ID == strings.ToLower(name))) {
+					ck := map[int]string{}
+					for k, v := range gp.Keys {
+						if k >= 0 && (kb.NumLEDs <= 0 || k < kb.NumLEDs) {
+							ck[k] = v
+						}
+					}
+					if len(ck) == 0 && len(gp.KeyLabels) > 0 && len(kb.Cells) > 0 {
+						for _, cell := range kb.Cells {
+							if col, ok := gp.KeyLabels[cell.Label]; ok {
+								ck[cell.LED] = col
+							}
+						}
+					}
+					d.cfg.CustomKeys = ck
+					d.cfg.CustomUseBg = gp.UseCustomBg
+					if strings.HasPrefix(gp.BgHex, "#") && len(gp.BgHex) == 7 {
+						d.cfg.CustomBgHex = gp.BgHex
+					}
+					d.cfg.Mode = "custom"
+					d.cfg.ActiveGamePreset = gp.ID
+					d.saveDirty = true
+					break
+				}
+			}
+		}
+
+	case "delete":
+		var kept []GamePreset
+		for _, gp := range d.cfg.GamePresets {
+			matchID := id != "" && gp.ID == id
+			matchName := name != "" && strings.EqualFold(gp.Name, name)
+			if matchID || matchName {
+				if d.cfg.ActiveGamePreset == gp.ID {
+					d.cfg.ActiveGamePreset = ""
+				}
+				continue
+			}
+			kept = append(kept, gp)
+		}
+		if kept == nil {
+			kept = []GamePreset{}
+		}
+		d.cfg.GamePresets = kept
+		d.saveDirty = true
+	}
+	cfg := d.cfg
+	d.mu.Unlock()
+
+	d.ambi.SetActive(cfg.Mode == "ambilight")
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cfg)
+}
+
 func (d *StudioDaemon) handlePreset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -377,17 +553,23 @@ func (d *StudioDaemon) handlePreset(w http.ResponseWriter, r *http.Request) {
 				ck[k] = v
 			}
 			p := SavedPreset{
-				Name:        name,
-				Mode:        d.cfg.Mode,
-				Palette:     d.cfg.Palette,
-				Primary:     d.cfg.Primary,
-				Secondary:   d.cfg.Secondary,
-				Accent:      d.cfg.Accent,
-				Brightness:  d.cfg.Brightness,
-				Speed:       d.cfg.Speed,
-				Sensitivity: d.cfg.Sensitivity,
-				BgDim:       d.cfg.BgDim,
-				CustomKeys:  ck,
+				Name:          name,
+				Mode:          d.cfg.Mode,
+				Palette:       d.cfg.Palette,
+				Primary:       d.cfg.Primary,
+				Secondary:     d.cfg.Secondary,
+				Accent:        d.cfg.Accent,
+				WaveStyle:     d.cfg.WaveStyle,
+				WaveColorMode: d.cfg.WaveColorMode,
+				WaveLineHex:   d.cfg.WaveLineHex,
+				WaveBgHex:     d.cfg.WaveBgHex,
+				CustomUseBg:   d.cfg.CustomUseBg,
+				CustomBgHex:   d.cfg.CustomBgHex,
+				Brightness:    d.cfg.Brightness,
+				Speed:         d.cfg.Speed,
+				Sensitivity:   d.cfg.Sensitivity,
+				BgDim:         d.cfg.BgDim,
+				CustomKeys:    ck,
 			}
 			replaced := false
 			for i := range d.cfg.Presets {
@@ -410,17 +592,32 @@ func (d *StudioDaemon) handlePreset(w http.ResponseWriter, r *http.Request) {
 				d.cfg.Primary = p.Primary
 				d.cfg.Secondary = p.Secondary
 				d.cfg.Accent = p.Accent
+				if p.WaveStyle != "" {
+					d.cfg.WaveStyle = p.WaveStyle
+				}
+				if p.WaveColorMode != "" {
+					d.cfg.WaveColorMode = p.WaveColorMode
+				}
+				if p.WaveLineHex != "" {
+					d.cfg.WaveLineHex = p.WaveLineHex
+				}
+				if p.WaveBgHex != "" {
+					d.cfg.WaveBgHex = p.WaveBgHex
+				}
+				d.cfg.CustomUseBg = p.CustomUseBg
+				if p.CustomBgHex != "" {
+					d.cfg.CustomBgHex = p.CustomBgHex
+				}
 				d.cfg.Brightness = p.Brightness
 				d.cfg.Speed = p.Speed
 				d.cfg.Sensitivity = p.Sensitivity
 				d.cfg.BgDim = p.BgDim
-				if len(p.CustomKeys) > 0 {
-					ck := map[int]string{}
-					for k, v := range p.CustomKeys {
-						ck[k] = v
-					}
-					d.cfg.CustomKeys = ck
+				ck := map[int]string{}
+				for k, v := range p.CustomKeys {
+					ck[k] = v
 				}
+				d.cfg.CustomKeys = ck
+				normalizeConfig(&d.cfg)
 				d.saveDirty = true
 				break
 			}

@@ -57,6 +57,8 @@ func main() {
 	deviceFlag := flag.String("device", "", "Select target OpenRGB keyboard name")
 	modeFlag := flag.String("mode", "", "Set lighting mode (music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
 	paletteFlag := flag.String("palette", "", "Set palette (sunset-twilight, cyberpunk, aurora, baldurs-gate, synthwave, cachy-emerald)")
+	waveStyleFlag := flag.String("wave-style", "", "Set music wave style (area, line, osc)")
+	gamePresetFlag := flag.String("game-preset", "", "Load a custom game preset or built-in template (fps, bg3, coder)")
 	brightFlag := flag.Float64("brightness", -1, "Set master brightness / intensity (0-100)")
 	orgbAddr := flag.String("openrgb", DefaultORGBAddr, "OpenRGB SDK server address")
 	listenAddr := flag.String("listen", DefaultStudioAddr, "KeyWave Studio local HTTP/SSE listen address")
@@ -89,7 +91,17 @@ func main() {
 		return
 	}
 
-	if *deviceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *brightFlag >= 0 {
+	if *gamePresetFlag != "" {
+		if err := postJSON(baseURL, "/api/game-preset", map[string]any{"action": "load", "name": *gamePresetFlag}); err != nil {
+			fmt.Fprintf(os.Stderr, "game preset load failed: %v\n", err)
+			os.Exit(1)
+		}
+		if *deviceFlag == "" && *modeFlag == "" && *paletteFlag == "" && *waveStyleFlag == "" && *brightFlag < 0 {
+			return
+		}
+	}
+
+	if *deviceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *waveStyleFlag != "" || *brightFlag >= 0 {
 		patch := map[string]any{}
 		if *deviceFlag != "" {
 			patch["device_name"] = *deviceFlag
@@ -99,6 +111,9 @@ func main() {
 		}
 		if *paletteFlag != "" {
 			patch["palette"] = *paletteFlag
+		}
+		if *waveStyleFlag != "" {
+			patch["wave_style"] = *waveStyleFlag
 		}
 		if *brightFlag >= 0 {
 			patch["brightness"] = *brightFlag

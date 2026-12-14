@@ -25,7 +25,7 @@ It compiles into a **single ~7 MB self-contained binary** (`keywave-studio`) tha
 
 | Mode | ID | Description |
 | :--- | :--- | :--- |
-| 🎵 **Music Wave** | `music` | Adaptive *N*-band logarithmic FFT audio spectrum (`42 Hz – 13.5 kHz`) with psychoacoustic tilt, Automatic Gain Control, floating peak-hold caps, sub-bass shockwave ripple, and smart silence standby |
+| 🎵 **Music Wave** | `music` | Adaptive *N*-band FFT spectrum & time-domain audio visualizer with **3 wave styles** (**Area Bars**, **Spectrum Line**, **Oscilloscope**), dedicated **Line & BG color pickers** (or 3-stop palette), floating peak caps, sub-bass shockwave, and smart silence standby |
 | 🖥️ **Screen Ambilight** | `ambilight` | Projects live on-screen display colors onto your keyboard's physical rows & columns in real time |
 | 📊 **Telemetry HUD** | `telemetry` | Turns your keyboard into a live hardware dashboard: CPU usage bar (top row), RAM usage bar (second row), and live GPU/CPU °C thermal glow |
 | 🌌 **Aurora Plasma** | `aurora` | Multi-octave 2D Northern Borealis plasma waves flowing across the matrix |
@@ -33,7 +33,7 @@ It compiles into a **single ~7 MB self-contained binary** (`keywave-studio`) tha
 | 💻 **Cyber Rain** | `matrix` | Cascading digital droplets with bright heads and fading trails |
 | 🌈 **Wave Gradient** | `gradient` | Smooth 3-stop diagonal color sweep |
 | ☀️ **Solid Glow** | `static` | Clean uniform illumination in your chosen color and intensity |
-| 🖌️ **Per-Key Paint** | `custom` | Click & drag across the live virtual keyboard to paint individual keys (`right-click` to erase) + 1-click templates (**FPS WASD**, **RPG Hotbar**, **Coder/Vim**) |
+| 🖌️ **Per-Key Paint** | `custom` | Click & drag on-screen **or toggle `⌨️ Record Keys` to press physical keys** to paint individual keycaps (`right-click` or `🧽 Eraser` to erase), optional custom **Game BG** backdrop, built-in templates (**FPS WASD**, **RPG Hotbar**, **Coder/Vim**), and **Custom Game Presets** |
 
 Includes **6 built-in palettes** (*Sunset-Twilight*, *Night City Neon*, *Northern Borealis*, *Avernus Hellfire*, *Outrun 1986*, *CachyOS Emerald*), 4 live color pickers, sliders for **Master Intensity**, **Speed**, **Audio Sensitivity**, and **Dark-Room Backdrop**, plus **Custom Profile saving/loading** (`~/.config/keywave-studio/config.json`).
 
@@ -80,8 +80,11 @@ keywave-studio
 # Cycle through lighting modes (ideal for a WM hotkey like Super+Alt+K)
 keywave-studio --cycle
 
-# Script modes, palettes, target device, or brightness directly from terminal/scripts
-keywave-studio --mode music --palette cyberpunk --brightness 85
+# Script modes, wave styles, custom game presets, palettes, target device, or brightness
+keywave-studio --mode music --wave-style line --brightness 85
+keywave-studio --mode music --wave-style osc
+keywave-studio --game-preset "Valorant"
+keywave-studio --game-preset fps
 keywave-studio --mode ambilight
 keywave-studio --device "G512 RGB MECHANICAL GAMING KEYBOARD"
 ```
