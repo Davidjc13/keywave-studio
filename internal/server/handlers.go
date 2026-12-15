@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Davidjc13/keywave-studio/internal/audio"
 	"github.com/Davidjc13/keywave-studio/internal/colorutil"
 	"github.com/Davidjc13/keywave-studio/internal/config"
 	"github.com/Davidjc13/keywave-studio/internal/effects"
@@ -28,12 +29,17 @@ func (d *Daemon) handleState(w http.ResponseWriter, r *http.Request) {
 	if d.tele != nil {
 		teleSnap = d.tele.Snapshot()
 	}
+	var audioStatus audio.Status
+	if d.audio != nil {
+		audioStatus = d.audio.Status()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"config":     cfg,
 		"keyboard":   d.orgb.Info(),
 		"mouse":      d.activeMouseInfo(),
+		"audio":      audioStatus,
 		"kb_rev":     kbRev,
 		"rescanning": rescanning,
 		"palettes":   config.BuiltinPalettes,
@@ -80,6 +86,7 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	var newDev *string
 	var newMouseDev *string
+	var newAudioSrc *string
 	d.mu.Lock()
 	if v, ok := patch["device_name"].(string); ok {
 		d.cfg.DeviceName = v
@@ -88,6 +95,14 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if v, ok := patch["mouse_device"].(string); ok {
 		d.cfg.MouseDevice = v
 		newMouseDev = &v
+	}
+	if v, ok := patch["audio_source"].(string); ok {
+		s := strings.TrimSpace(v)
+		if strings.EqualFold(s, "auto") || strings.EqualFold(s, "default") {
+			s = ""
+		}
+		d.cfg.AudioSource = s
+		newAudioSrc = &s
 	}
 	if v, ok := patch["mode"].(string); ok && v != "" {
 		d.cfg.Mode = v
@@ -218,6 +233,9 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if d.audio != nil {
+		if newAudioSrc != nil {
+			d.audio.SetPreferredSource(*newAudioSrc)
+		}
 		d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)
 	}
 	if d.ambi != nil {

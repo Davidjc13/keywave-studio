@@ -111,8 +111,9 @@ type SavedPreset struct {
 }
 
 type StudioConfig struct {
-	DeviceName       string         `json:"device_name"` // Empty = auto-select first keyboard
-	Mode             string         `json:"mode"`        // music, pulse, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static
+	DeviceName       string         `json:"device_name"`            // Empty = auto-select first keyboard
+	AudioSource      string         `json:"audio_source,omitempty"` // Empty = smart auto-follow active output (headphones/speakers)
+	Mode             string         `json:"mode"`                   // music, pulse, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static
 	Palette          string         `json:"palette"`
 	Primary          string         `json:"primary"`
 	Secondary        string         `json:"secondary"`
@@ -200,6 +201,10 @@ func configFilePath() string {
 }
 
 func Normalize(cfg *StudioConfig) {
+	cfg.AudioSource = strings.TrimSpace(cfg.AudioSource)
+	if strings.EqualFold(cfg.AudioSource, "auto") || strings.EqualFold(cfg.AudioSource, "default") {
+		cfg.AudioSource = ""
+	}
 	switch cfg.WaveStyle {
 	case "area", "line", "osc", "pulse":
 	default:

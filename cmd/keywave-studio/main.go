@@ -61,6 +61,7 @@ func main() {
 	rescanFlag := flag.Bool("rescan", false, "Rescan USB/HID buses for newly connected keyboards")
 	cycleFlag := flag.Bool("cycle", false, "Cycle to the next lighting mode")
 	deviceFlag := flag.String("device", "", "Select target OpenRGB keyboard name")
+	audioSourceFlag := flag.String("audio-source", "", "Select audio output channel ('auto' or device name, e.g. 'Headphones')")
 	modeFlag := flag.String("mode", "", "Set lighting mode (music, pulse, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
 	paletteFlag := flag.String("palette", "", "Set palette (sunset-twilight, cyberpunk, aurora, baldurs-gate, synthwave, cachy-emerald)")
 	waveStyleFlag := flag.String("wave-style", "", "Set music wave style (area, line, osc, pulse)")
@@ -113,15 +114,18 @@ func main() {
 			fmt.Fprintf(os.Stderr, "game preset load failed: %v\n", err)
 			os.Exit(1)
 		}
-		if *deviceFlag == "" && *modeFlag == "" && *paletteFlag == "" && *waveStyleFlag == "" && *mouseWaveFlag == "" && *mouseStyleFlag == "" && *mouseColorsFlag == "" && *brightFlag < 0 {
+		if *deviceFlag == "" && *audioSourceFlag == "" && *modeFlag == "" && *paletteFlag == "" && *waveStyleFlag == "" && *mouseWaveFlag == "" && *mouseStyleFlag == "" && *mouseColorsFlag == "" && *brightFlag < 0 {
 			return
 		}
 	}
 
-	if *deviceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *waveStyleFlag != "" || *mouseWaveFlag != "" || *mouseStyleFlag != "" || *mouseColorsFlag != "" || *brightFlag >= 0 {
+	if *deviceFlag != "" || *audioSourceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *waveStyleFlag != "" || *mouseWaveFlag != "" || *mouseStyleFlag != "" || *mouseColorsFlag != "" || *brightFlag >= 0 {
 		patch := map[string]any{}
 		if *deviceFlag != "" {
 			patch["device_name"] = *deviceFlag
+		}
+		if *audioSourceFlag != "" {
+			patch["audio_source"] = *audioSourceFlag
 		}
 		if *modeFlag != "" {
 			patch["mode"] = *modeFlag

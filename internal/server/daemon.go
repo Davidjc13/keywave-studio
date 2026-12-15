@@ -33,6 +33,7 @@ type Daemon struct {
 	lastMouseLEDs []colorutil.RGB
 	lastSync      colorutil.RGB
 	lastKBName    string
+	lastAudioRev  uint64
 	kbRev         uint64
 	rescanning    bool
 	unparkFrames  int
@@ -61,6 +62,7 @@ func NewDaemon(orgbAddr, listenAddr string) *Daemon {
 		listenAddr:  listenAddr,
 	}
 	d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)
+	d.audio.SetPreferredSource(cfg.AudioSource)
 	d.ambi.SetActive(cfg.Mode == "ambilight")
 	return d
 }
@@ -319,6 +321,13 @@ func (d *Daemon) renderLoop() {
 		}
 
 		audioSnap := d.audio.Snapshot()
+		audioSt := d.audio.Status()
+		if audioSt.Rev != d.lastAudioRev {
+			d.lastAudioRev = audioSt.Rev
+			d.mu.Lock()
+			d.kbRev++
+			d.mu.Unlock()
+		}
 		teleSnap := d.tele.Snapshot()
 		var ambiGrid [][]colorutil.RGB
 		if cfg.Mode == "ambilight" {

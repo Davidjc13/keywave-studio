@@ -26,12 +26,29 @@ type Snapshot struct {
 	SilentSecs float64
 }
 
+type DeviceInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	IsDefault bool   `json:"is_default"`
+}
+
+type Status struct {
+	Preferred string       `json:"preferred"`
+	ActiveID  string       `json:"active_id"`
+	Active    string       `json:"active"`
+	Devices   []DeviceInfo `json:"devices"`
+	Rev       uint64       `json:"rev"`
+}
+
 type Engine struct {
 	mu       sync.Mutex
 	cols     int
 	snap     Snapshot
 	sens     float64
 	decaySpd float64
+	prefSrc  string
+	status   Status
+	sourceCh chan struct{}
 	stopCh   chan struct{}
 }
 
@@ -43,7 +60,11 @@ func NewEngine(cols int) *Engine {
 		cols:     cols,
 		sens:     1.0,
 		decaySpd: 1.0,
+		sourceCh: make(chan struct{}, 1),
 		stopCh:   make(chan struct{}),
+		status: Status{
+			Devices: []DeviceInfo{},
+		},
 		snap: Snapshot{
 			Bands:      make([]float64, cols),
 			Peaks:      make([]float64, cols),
@@ -54,6 +75,88 @@ func NewEngine(cols int) *Engine {
 	}
 	go ae.loop()
 	return ae
+}
+
+func (a *Engine) SetPreferredSource(src string) {
+	norm := normalizeSourcePref(src)
+	a.mu.Lock()
+	changed := a.prefSrc != norm
+	a.prefSrc = norm
+	a.status.Preferred = norm
+	if changed {
+		a.status.Rev++
+	}
+	a.mu.Unlock()
+	if changed {
+		select {
+		case a.sourceCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *Engine) PreferredSource() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prefSrc
+}
+
+func (a *Engine) Status() Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	devs := make([]DeviceInfo, len(a.status.Devices))
+	copy(devs, a.status.Devices)
+	return Status{
+		Preferred: a.status.Preferred,
+		ActiveID:  a.status.ActiveID,
+		Active:    a.status.Active,
+		Devices:   devs,
+		Rev:       a.status.Rev,
+	}
+}
+
+func (a *Engine) updateStatus(activeID, activeName string, devices []DeviceInfo) {
+	if devices == nil {
+		devices = []DeviceInfo{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	changed := a.status.ActiveID != activeID || a.status.Active != activeName || len(a.status.Devices) != len(devices)
+	if !changed {
+		for i := range devices {
+			if a.status.Devices[i] != devices[i] {
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		cp := make([]DeviceInfo, len(devices))
+		copy(cp, devices)
+		a.status.ActiveID = activeID
+		a.status.Active = activeName
+		a.status.Devices = cp
+		a.status.Rev++
+	}
+}
+
+func candidatesToDeviceInfos(cands []endpointCandidate) []DeviceInfo {
+	out := make([]DeviceInfo, 0, len(cands))
+	for _, c := range cands {
+		name := c.Name
+		if name == "" {
+			name = c.ID
+		}
+		if name == "" {
+			continue
+		}
+		out = append(out, DeviceInfo{
+			ID:        c.ID,
+			Name:      name,
+			IsDefault: c.IsMultimediaDef || c.IsConsoleDef,
+		})
+	}
+	return out
 }
 
 func (a *Engine) SetColumns(cols int) {
@@ -177,7 +280,7 @@ func (a *Engine) loop() {
 	waveAgcPeak := 0.18
 	silentFrames := TargetFPS * 5
 
-	streamDesktopAudio(a.stopCh, func(mono []float64, sampleRate int) {
+	streamDesktopAudio(a, a.stopCh, a.sourceCh, func(mono []float64, sampleRate int) {
 		if len(mono) == 0 {
 			return
 		}

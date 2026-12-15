@@ -11,10 +11,16 @@ import (
 	"time"
 )
 
-func streamDesktopAudio(stopCh <-chan struct{}, onChunk func(mono []float64, sampleRate int)) {
+func streamDesktopAudio(
+	eng *Engine,
+	stopCh <-chan struct{},
+	sourceCh <-chan struct{},
+	onChunk func(mono []float64, sampleRate int),
+) {
 	bytesPerChunk := ChunkFrames * Channels * 4
 	rawBuf := make([]byte, bytesPerChunk)
 	monoBuf := make([]float64, ChunkFrames)
+	prevDefID := ""
 
 	for {
 		select {
@@ -23,11 +29,26 @@ func streamDesktopAudio(stopCh <-chan struct{}, onChunk func(mono []float64, sam
 		default:
 		}
 
-		curSink := defaultPulseSink()
-		monitor := "@DEFAULT_MONITOR@"
-		if curSink != "" {
-			monitor = curSink + ".monitor"
+		sinks, defSink := listPulseSinks()
+		target, hasTarget := selectAudioEndpoint(sinks, eng.PreferredSource(), "", false, prevDefID)
+		if defSink != "" {
+			prevDefID = defSink
 		}
+
+		curSink := target.ID
+		curName := target.Name
+		monitor := "@DEFAULT_MONITOR@"
+		if hasTarget && curSink != "" {
+			monitor = curSink + ".monitor"
+		} else if defSink != "" {
+			curSink = defSink
+			curName = defSink
+			monitor = defSink + ".monitor"
+		}
+		if curName == "" {
+			curName = "Default Audio Output"
+		}
+		eng.updateStatus(curSink, curName, candidatesToDeviceInfos(sinks))
 
 		cmd := exec.Command(
 			"parecord",
@@ -48,18 +69,24 @@ func streamDesktopAudio(stopCh <-chan struct{}, onChunk func(mono []float64, sam
 			continue
 		}
 
+		abortDone := make(chan struct{})
+		go func() {
+			select {
+			case <-stopCh:
+				_ = cmd.Process.Kill()
+			case <-sourceCh:
+				_ = cmd.Process.Kill()
+			case <-abortDone:
+			}
+		}()
+
 		sinkCheck := 0
+		windowMaxRMS := 0.0
 		for {
 			if _, err := io.ReadFull(stdout, rawBuf); err != nil {
 				break
 			}
-			sinkCheck++
-			if sinkCheck >= TargetFPS*3 {
-				sinkCheck = 0
-				if ns := defaultPulseSink(); ns != "" && ns != curSink {
-					break
-				}
-			}
+			var sumSq float64
 			for i := 0; i < ChunkFrames; i++ {
 				off := i * 8
 				l := math.Float32frombits(binary.LittleEndian.Uint32(rawBuf[off : off+4]))
@@ -69,13 +96,37 @@ func streamDesktopAudio(stopCh <-chan struct{}, onChunk func(mono []float64, sam
 					m = 0
 				}
 				monoBuf[i] = m
+				sumSq += m * m
 			}
+			rms := math.Sqrt(sumSq / float64(ChunkFrames))
+			if rms > windowMaxRMS {
+				windowMaxRMS = rms
+			}
+
+			sinkCheck++
+			if sinkCheck >= TargetFPS*2 {
+				curHasSignal := windowMaxRMS >= activeStreamRMSThreshold
+				sinkCheck = 0
+				windowMaxRMS = 0
+
+				nextSinks, nextDef := listPulseSinks()
+				nextTarget, ok := selectAudioEndpoint(nextSinks, eng.PreferredSource(), curSink, curHasSignal, prevDefID)
+				if nextDef != "" {
+					prevDefID = nextDef
+				}
+				eng.updateStatus(curSink, curName, candidatesToDeviceInfos(nextSinks))
+				if ok && nextTarget.ID != "" && nextTarget.ID != curSink {
+					break
+				}
+			}
+
 			onChunk(monoBuf, SampleRate)
 		}
 
+		close(abortDone)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 	}
 }
 
@@ -85,4 +136,57 @@ func defaultPulseSink() string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func listPulseSinks() ([]endpointCandidate, string) {
+	defSink := defaultPulseSink()
+	out, err := exec.Command("pactl", "list", "sinks").Output()
+	if err != nil {
+		if defSink != "" {
+			return []endpointCandidate{{
+				ID:              defSink,
+				Name:            defSink,
+				IsMultimediaDef: true,
+				IsConsoleDef:    true,
+			}}, defSink
+		}
+		return nil, ""
+	}
+
+	var res []endpointCandidate
+	var cur endpointCandidate
+	inSink := false
+	flush := func() {
+		if inSink && cur.ID != "" {
+			if cur.Name == "" {
+				cur.Name = cur.ID
+			}
+			cur.IsMultimediaDef = cur.ID == defSink
+			cur.IsConsoleDef = cur.ID == defSink
+			res = append(res, cur)
+		}
+		cur = endpointCandidate{}
+	}
+
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Sink #") {
+			flush()
+			inSink = true
+			continue
+		}
+		if !inSink {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "State:"); ok {
+			st := strings.TrimSpace(v)
+			cur.Running = strings.EqualFold(st, "RUNNING")
+		} else if v, ok := strings.CutPrefix(line, "Name:"); ok && cur.ID == "" {
+			cur.ID = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "Description:"); ok && cur.Name == "" {
+			cur.Name = strings.TrimSpace(v)
+		}
+	}
+	flush()
+	return res, defSink
 }

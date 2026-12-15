@@ -332,6 +332,39 @@ body {
   font-weight: 700;
   color: var(--gold);
 }
+.audio-src-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.audio-src-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.audio-active-tag {
+  color: var(--emerald);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+.audio-select {
+  max-width: 225px;
+  text-overflow: ellipsis;
+}
 .seg-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

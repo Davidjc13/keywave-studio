@@ -28,7 +28,7 @@
         <span class="dot" id="connDot"></span>
         <span id="statusTxt">30 FPS Live</span>
       </div>
-      <div class="pill">
+      <div class="pill" id="audioPill" title="Live desktop audio capture level">
         <span>AUDIO</span>
         <div class="vu-track"><div class="vu-fill" id="vuBar"></div></div>
       </div>
@@ -80,6 +80,15 @@
         <div class="wave-head">
           <span>🎵 Music Wave Style &amp; Line / BG Colors</span>
           <span style="font-size:10.5px;color:var(--muted);font-weight:500;" id="waveModeHint">Area • Palette</span>
+        </div>
+        <div class="audio-src-row">
+          <div class="audio-src-meta">
+            <span>🔊 Channel:</span>
+            <span class="audio-active-tag" id="audioActiveName" title="Currently captured audio playback channel">Detecting...</span>
+          </div>
+          <select class="dev-select audio-select" id="audioSelect" onchange="switchAudioSource(this.value)" title="Choose which audio output channel Music Wave &amp; Beat Pulse listen to (Auto follows active headphones/speakers)">
+            <option value="">✨ Auto (Follow Active Audio)</option>
+          </select>
         </div>
         <div class="seg-row">
           <button class="seg-btn" id="btnWaveArea" onclick="patchCfg({mode:'music', wave_style:'area'})">📊 Area Bars</button>

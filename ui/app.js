@@ -461,8 +461,45 @@ function renderGamePresets(cfg) {
   });
 }
 
+function buildAudioUI(audioInfo, cfg) {
+  const sel = document.getElementById("audioSelect");
+  const activeTag = document.getElementById("audioActiveName");
+  const audioPill = document.getElementById("audioPill");
+  if (!sel || !activeTag) return;
+
+  const pref = (cfg && cfg.audio_source) ? String(cfg.audio_source) : "";
+  const devs = (audioInfo && audioInfo.devices) || [];
+  const activeName = (audioInfo && audioInfo.active) || "Default Output";
+
+  activeTag.textContent = activeName;
+  activeTag.title = `Capturing live audio from: ${activeName}`;
+  if (audioPill) {
+    audioPill.title = `Capturing audio from: ${activeName}`;
+  }
+
+  let matchedPref = pref === "";
+  const opts = [`<option value="" ${pref === "" ? "selected" : ""}>✨ Auto (Follow Active Audio)</option>`];
+  for (const d of devs) {
+    const id = d.id || d.name || "";
+    const isSel = pref !== "" && (pref === id || pref.toLowerCase() === String(d.name || "").toLowerCase());
+    if (isSel) matchedPref = true;
+    const star = d.is_default ? " ★" : "";
+    opts.push(`<option value="${escapeHtml(id)}" ${isSel ? "selected" : ""}>${escapeHtml(d.name || id)}${star}</option>`);
+  }
+  if (!matchedPref && pref !== "") {
+    opts.push(`<option value="${escapeHtml(pref)}" selected>🔌 ${escapeHtml(pref)} (offline)</option>`);
+  }
+  sel.innerHTML = opts.join("");
+}
+
+async function switchAudioSource(src) {
+  await patchCfg({ audio_source: src });
+  setTimeout(refreshState, 160);
+}
+
 function syncControls(cfg) {
   renderModes(cfg);
+  if (state) buildAudioUI(state.audio, cfg);
   if (state && state.palettes) renderPalettes(state.palettes, cfg.palette);
   document.getElementById("colPrimary").value = cfg.primary;
   document.getElementById("colSecondary").value = cfg.secondary;
@@ -581,6 +618,7 @@ async function refreshState() {
     }
     buildKeyboard(state.keyboard);
     buildMouseUI(state.mouse);
+    buildAudioUI(state.audio, state.config);
     syncControls(state.config);
     updateLEDColors(state.leds);
     updateMouseColors(state.mouse_leds);

@@ -79,6 +79,37 @@ func TestEmbeddedUIAssetsServed(t *testing.T) {
 	}
 }
 
+func TestAudioSourceConfigSelectionAndResetToAuto(t *testing.T) {
+	d := &Daemon{
+		cfg:   config.Default(),
+		orgb:  openrgb.NewClient(),
+		audio: audio.NewEngine(8),
+		subs:  make(map[chan []byte]struct{}),
+	}
+
+	b, _ := json.Marshal(map[string]any{"audio_source": "Headphones (WH-1000XM5 Stereo)"})
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(b))
+	rec := httptest.NewRecorder()
+	d.handleConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := d.audio.PreferredSource(); got != "Headphones (WH-1000XM5 Stereo)" {
+		t.Fatalf("expected preferred audio source set, got %q", got)
+	}
+
+	b2, _ := json.Marshal(map[string]any{"audio_source": "auto"})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(b2))
+	rec2 := httptest.NewRecorder()
+	d.handleConfig(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("POST /api/config auto HTTP %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if got := d.audio.PreferredSource(); got != "" || d.cfg.AudioSource != "" {
+		t.Fatalf("expected auto audio_source normalized to empty string, got pref=%q cfg=%q", got, d.cfg.AudioSource)
+	}
+}
+
 func TestCustomGamePresetsAndCustomBackdrop(t *testing.T) {
 	kb := makeTestKeyboard(2, 4, map[[2]int]string{
 		{0, 0}: "ESC",
