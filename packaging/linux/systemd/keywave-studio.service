@@ -1,8 +1,9 @@
 [Unit]
 Description=KeyWave Studio Universal Go RGB & Audio DSP Engine
 After=graphical-session.target openrgb.service
-Requires=openrgb.service
+Wants=openrgb.service
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

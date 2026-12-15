@@ -4,7 +4,9 @@
 # ==============================================================================
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+UDEV_RULES="$REPO_DIR/packaging/linux/udev/60-keywave-mouse.rules"
 SKIP_DEPS=false
 
 while [[ $# -gt 0 ]]; do
@@ -32,6 +34,13 @@ if [[ "$SKIP_DEPS" == false ]]; then
         log "Unknown package manager — ensure Go, OpenRGB, GTK3, WebKit2GTK-4.1, and parecord are installed."
     fi
 
+    sudo udevadm control --reload-rules || true
+    sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
+fi
+
+if [[ -f "$UDEV_RULES" ]] && [[ ! -f /etc/udev/rules.d/60-keywave-mouse.rules ]]; then
+    log "Installing udev permissions for Holtek / Redragon RGB gaming mice (04d9:fc61)..."
+    sudo install -Dm644 "$UDEV_RULES" /etc/udev/rules.d/60-keywave-mouse.rules || true
     sudo udevadm control --reload-rules || true
     sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
 fi

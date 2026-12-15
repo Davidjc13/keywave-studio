@@ -1,11 +1,11 @@
-package main
+package audio
 
 import (
 	"math"
 	"math/cmplx"
-	"strconv"
 	"sync"
-	"time"
+
+	"github.com/Davidjc13/keywave-studio/internal/colorutil"
 )
 
 const (
@@ -16,7 +16,7 @@ const (
 	FFTSize     = 2048
 )
 
-type AudioSnapshot struct {
+type Snapshot struct {
 	Bands      []float64
 	Peaks      []float64
 	BassWave   []float64
@@ -26,25 +26,25 @@ type AudioSnapshot struct {
 	SilentSecs float64
 }
 
-type AudioEngine struct {
+type Engine struct {
 	mu       sync.Mutex
 	cols     int
-	snap     AudioSnapshot
+	snap     Snapshot
 	sens     float64
 	decaySpd float64
 	stopCh   chan struct{}
 }
 
-func NewAudioEngine(cols int) *AudioEngine {
+func NewEngine(cols int) *Engine {
 	if cols < 1 {
 		cols = 21
 	}
-	ae := &AudioEngine{
+	ae := &Engine{
 		cols:     cols,
 		sens:     1.0,
 		decaySpd: 1.0,
 		stopCh:   make(chan struct{}),
-		snap: AudioSnapshot{
+		snap: Snapshot{
 			Bands:      make([]float64, cols),
 			Peaks:      make([]float64, cols),
 			BassWave:   make([]float64, cols),
@@ -56,7 +56,7 @@ func NewAudioEngine(cols int) *AudioEngine {
 	return ae
 }
 
-func (a *AudioEngine) SetColumns(cols int) {
+func (a *Engine) SetColumns(cols int) {
 	if cols < 1 {
 		cols = 1
 	}
@@ -71,17 +71,17 @@ func (a *AudioEngine) SetColumns(cols int) {
 	a.mu.Unlock()
 }
 
-func (a *AudioEngine) SetParams(sensitivity, decaySpeed float64) {
+func (a *Engine) SetParams(sensitivity, decaySpeed float64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.sens = clampF(sensitivity, 0.2, 3.5)
-	a.decaySpd = clampF(decaySpeed, 0.2, 2.5)
+	a.sens = colorutil.ClampF(sensitivity, 0.2, 3.5)
+	a.decaySpd = colorutil.ClampF(decaySpeed, 0.2, 2.5)
 }
 
-func (a *AudioEngine) Snapshot() AudioSnapshot {
+func (a *Engine) Snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return AudioSnapshot{
+	return Snapshot{
 		Bands:      append([]float64(nil), a.snap.Bands...),
 		Peaks:      append([]float64(nil), a.snap.Peaks...),
 		BassWave:   append([]float64(nil), a.snap.BassWave...),
@@ -151,7 +151,7 @@ func buildBandTables(cols, sampleRate int) (binLo, binHi []int, tilt []float64) 
 	return binLo, binHi, tilt
 }
 
-func (a *AudioEngine) loop() {
+func (a *Engine) loop() {
 	hann := make([]float64, FFTSize)
 	for i := 0; i < FFTSize; i++ {
 		hann[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(FFTSize-1)))
@@ -259,9 +259,9 @@ func (a *AudioEngine) loop() {
 			agcPeak = math.Max(0.004, 0.986*agcPeak+0.014*frameMax)
 		}
 
-		decayKeep := clampF(0.84-0.14*(decaySpd-1.0), 0.50, 0.94)
+		decayKeep := colorutil.ClampF(0.84-0.14*(decaySpd-1.0), 0.50, 0.94)
 		for c := 0; c < cols; c++ {
-			v := clampF((smoothed[c]/(agcPeak*1.08+1e-6))*sens, 0.0, 1.0)
+			v := colorutil.ClampF((smoothed[c]/(agcPeak*1.08+1e-6))*sens, 0.0, 1.0)
 			if silentFrames > 4 {
 				v = 0
 			} else {
@@ -343,11 +343,11 @@ func (a *AudioEngine) loop() {
 		} else {
 			waveAgcPeak = math.Max(0.006, 0.985*waveAgcPeak+0.015*waveFrameMax)
 		}
-		waveAlpha := clampF(0.58+0.16*(decaySpd-1.0), 0.30, 0.85)
+		waveAlpha := colorutil.ClampF(0.58+0.16*(decaySpd-1.0), 0.30, 0.85)
 		for c := 0; c < cols; c++ {
 			target := 0.0
 			if silentFrames <= 4 {
-				target = clampF((smoothWave[c]/(waveAgcPeak*1.05+1e-6))*sens, -1.0, 1.0)
+				target = colorutil.ClampF((smoothWave[c]/(waveAgcPeak*1.05+1e-6))*sens, -1.0, 1.0)
 			}
 			wave[c] = wave[c]*(1.0-waveAlpha) + target*waveAlpha
 		}
@@ -370,182 +370,4 @@ func (a *AudioEngine) loop() {
 		a.snap.SilentSecs = float64(silentFrames) / float64(TargetFPS)
 		a.mu.Unlock()
 	})
-}
-
-type TelemetrySnapshot struct {
-	CPUPct  float64 `json:"cpu_pct"`
-	RAMPct  float64 `json:"ram_pct"`
-	GPUTemp float64 `json:"gpu_temp"`
-	GPUPct  float64 `json:"gpu_pct"`
-	GPUKind string  `json:"gpu_kind"`
-}
-
-type TelemetryEngine struct {
-	mu   sync.Mutex
-	snap TelemetrySnapshot
-}
-
-func NewTelemetryEngine() *TelemetryEngine {
-	te := &TelemetryEngine{}
-	go te.loop()
-	return te
-}
-
-func (t *TelemetryEngine) Snapshot() TelemetrySnapshot {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.snap
-}
-
-func (t *TelemetryEngine) loop() {
-	var st platformTelemetryState
-	for {
-		time.Sleep(1 * time.Second)
-		snap := pollSystemTelemetry(&st)
-		t.mu.Lock()
-		t.snap = snap
-		t.mu.Unlock()
-	}
-}
-
-type AmbilightSampler struct {
-	mu     sync.Mutex
-	active bool
-	grid   [][]RGB
-	rows   int
-	cols   int
-}
-
-func NewAmbilightSampler(rows, cols int) *AmbilightSampler {
-	as := &AmbilightSampler{}
-	as.SetDimensions(rows, cols)
-	go as.loop()
-	return as
-}
-
-func (as *AmbilightSampler) SetDimensions(rows, cols int) {
-	if rows < 1 {
-		rows = 1
-	}
-	if cols < 1 {
-		cols = 1
-	}
-	as.mu.Lock()
-	if as.rows != rows || as.cols != cols {
-		as.rows = rows
-		as.cols = cols
-		as.grid = make([][]RGB, rows)
-		for r := 0; r < rows; r++ {
-			as.grid[r] = make([]RGB, cols)
-		}
-	}
-	as.mu.Unlock()
-}
-
-func (as *AmbilightSampler) SetActive(on bool) {
-	as.mu.Lock()
-	as.active = on
-	as.mu.Unlock()
-}
-
-func (as *AmbilightSampler) Grid() [][]RGB {
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	out := make([][]RGB, as.rows)
-	for r := 0; r < as.rows; r++ {
-		out[r] = append([]RGB(nil), as.grid[r]...)
-	}
-	return out
-}
-
-func parsePPMGrid(ppm []byte, rows, cols int) ([][]RGB, bool) {
-	if len(ppm) < 16 || string(ppm[0:2]) != "P6" {
-		return nil, false
-	}
-	idx := 2
-	nextToken := func() string {
-		for idx < len(ppm) {
-			if ppm[idx] == '#' {
-				for idx < len(ppm) && ppm[idx] != '\n' {
-					idx++
-				}
-			} else if ppm[idx] <= ' ' {
-				idx++
-			} else {
-				break
-			}
-		}
-		start := idx
-		for idx < len(ppm) && ppm[idx] > ' ' {
-			idx++
-		}
-		return string(ppm[start:idx])
-	}
-	w, err1 := strconv.Atoi(nextToken())
-	h, err2 := strconv.Atoi(nextToken())
-	maxv, err3 := strconv.Atoi(nextToken())
-	if err1 != nil || err2 != nil || err3 != nil || w <= 0 || h <= 0 || maxv <= 0 {
-		return nil, false
-	}
-	if idx < len(ppm) && ppm[idx] <= ' ' {
-		idx++
-	}
-	pix := ppm[idx:]
-	if len(pix) < w*h*3 {
-		return nil, false
-	}
-
-	res := make([][]RGB, rows)
-	for r := 0; r < rows; r++ {
-		res[r] = make([]RGB, cols)
-		y0 := r * h / rows
-		y1 := max(y0+1, (r+1)*h/rows)
-		for c := 0; c < cols; c++ {
-			x0 := c * w / cols
-			x1 := max(x0+1, (c+1)*w/cols)
-			var sr, sg, sb, cnt int
-			for y := y0; y < y1; y++ {
-				for x := x0; x < x1; x++ {
-					p := (y*w + x) * 3
-					sr += int(pix[p])
-					sg += int(pix[p+1])
-					sb += int(pix[p+2])
-					cnt++
-				}
-			}
-			if cnt > 0 {
-				res[r][c] = boostSaturation(RGB{
-					R: uint8(sr / cnt),
-					G: uint8(sg / cnt),
-					B: uint8(sb / cnt),
-				}, 1.45)
-			}
-		}
-	}
-	return res, true
-}
-
-func (as *AmbilightSampler) loop() {
-	for {
-		as.mu.Lock()
-		act := as.active
-		rows, cols := as.rows, as.cols
-		as.mu.Unlock()
-		if !act {
-			time.Sleep(250 * time.Millisecond)
-			continue
-		}
-		if sample, ok := captureScreenGrid(rows, cols); ok {
-			as.mu.Lock()
-			if len(as.grid) == rows && (rows == 0 || len(as.grid[0]) == cols) {
-				for r := 0; r < rows; r++ {
-					for c := 0; c < cols; c++ {
-						as.grid[r][c] = lerpRGB(as.grid[r][c], sample[r][c], 0.42)
-					}
-				}
-			}
-			as.mu.Unlock()
-		}
-		time.Sleep(60 * time.Millisecond)
-	}
 }

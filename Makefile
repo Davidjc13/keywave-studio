@@ -2,32 +2,40 @@ PREFIX      ?= $(HOME)/.local
 BINDIR      := $(PREFIX)/bin
 APPDIR      := $(PREFIX)/share/applications
 SYSTEMD_DIR := $(HOME)/.config/systemd/user
-BINARY      := keywave-studio
 
-.PHONY: all build build-linux build-windows build-all install uninstall clean
+BUILD_DIR   := bin
+DIST_DIR    := dist
+BINARY      := keywave-studio
+CMD_PKG     := ./cmd/keywave-studio
+
+.PHONY: all build build-linux build-windows build-all test install uninstall clean
 
 all: build
 
 build: build-linux
 
 build-linux:
-	CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w" -o $(BINARY) .
+	mkdir -p $(BUILD_DIR)
+	CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY) $(CMD_PKG)
 
 build-windows:
-	mkdir -p dist
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o dist/keywave-studio-windows-amd64.exe .
+	mkdir -p $(DIST_DIR)
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST_DIR)/keywave-studio-windows-amd64.exe $(CMD_PKG)
 
 build-all: build-linux build-windows
-	mkdir -p dist
-	cp -f $(BINARY) dist/keywave-studio-linux-amd64
+	mkdir -p $(DIST_DIR)
+	cp -f $(BUILD_DIR)/$(BINARY) $(DIST_DIR)/keywave-studio-linux-amd64
+
+test:
+	go test ./...
 
 install: build-linux
-	install -Dm755 $(BINARY) "$(BINDIR)/$(BINARY)"
+	install -Dm755 $(BUILD_DIR)/$(BINARY) "$(BINDIR)/$(BINARY)"
 	mkdir -p "$(APPDIR)" "$(SYSTEMD_DIR)"
-	sed "s|@BINDIR@|$(BINDIR)|g" packaging/keywave-studio.desktop > "$(APPDIR)/keywave-studio.desktop"
-	sed "s|@BINDIR@|$(BINDIR)|g" packaging/keywave-studio.service > "$(SYSTEMD_DIR)/keywave-studio.service"
+	sed "s|@BINDIR@|$(BINDIR)|g" packaging/linux/desktop/keywave-studio.desktop > "$(APPDIR)/keywave-studio.desktop"
+	sed "s|@BINDIR@|$(BINDIR)|g" packaging/linux/systemd/keywave-studio.service > "$(SYSTEMD_DIR)/keywave-studio.service"
 	@if [ ! -f "$(SYSTEMD_DIR)/openrgb.service" ]; then \
-		install -Dm644 packaging/openrgb.service "$(SYSTEMD_DIR)/openrgb.service"; \
+		install -Dm644 packaging/linux/systemd/openrgb.service "$(SYSTEMD_DIR)/openrgb.service"; \
 	fi
 	systemctl --user daemon-reload || true
 	systemctl --user enable --now openrgb.service keywave-studio.service || true
@@ -39,4 +47,4 @@ uninstall:
 	systemctl --user daemon-reload || true
 
 clean:
-	rm -rf $(BINARY) dist/
+	rm -rf $(BUILD_DIR)/ $(DIST_DIR)/ $(BINARY)

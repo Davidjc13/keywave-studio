@@ -1,0 +1,2 @@
+# Grant active desktop user (uaccess) non-root access to Holtek / Redragon 04d9:fc61 RGB Gaming Mouse vendor HID interface
+SUBSYSTEMS=="usb|hidraw", ATTRS{idVendor}=="04d9", ATTRS{idProduct}=="fc61", TAG+="uaccess", TAG+="KeyWave_Holtek_Gaming_Mouse"

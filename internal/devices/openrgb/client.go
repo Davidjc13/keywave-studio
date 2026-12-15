@@ -1,33 +1,21 @@
-package main
+package openrgb
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Davidjc13/keywave-studio/internal/colorutil"
+	"github.com/Davidjc13/keywave-studio/internal/config"
+	"github.com/Davidjc13/keywave-studio/internal/devices/mouse"
+	"github.com/Davidjc13/keywave-studio/internal/platform"
 )
-
-type RGB struct {
-	R uint8 `json:"r"`
-	G uint8 `json:"g"`
-	B uint8 `json:"b"`
-}
-
-type KeyCell struct {
-	Row     int    `json:"row"`
-	Col     int    `json:"col"`
-	RowSpan int    `json:"row_span"`
-	ColSpan int    `json:"col_span"`
-	LED     int    `json:"led"`
-	Label   string `json:"label"`
-	Span    []int  `json:"span"`
-}
 
 type DeviceSummary struct {
 	DevIdx    int    `json:"dev_idx"`
@@ -45,37 +33,8 @@ type SyncTarget struct {
 	Name       string
 	NumLEDs    int
 	HasDirect  bool
-	StaticMode *modeMeta
+	StaticMode *ModeMeta
 }
-
-type modeMeta struct {
-	Index      int
-	Value      int32
-	Flags      uint32
-	SpeedMin   uint32
-	SpeedMax   uint32
-	BrightMin  uint32
-	BrightMax  uint32
-	ColorsMin  uint32
-	ColorsMax  uint32
-	Speed      uint32
-	Brightness uint32
-	Direction  uint32
-	ColorMode  uint32
-	NumColors  int
-}
-
-const (
-	orgbPktRequestControllerCount = 0
-	orgbPktRequestControllerData  = 1
-	orgbPktRequestProtocolVersion = 40
-	orgbPktSetClientName          = 50
-	orgbPktDeviceListUpdated      = 100
-	orgbPktRequestRescanDevices   = 140
-	orgbPktUpdateLEDs             = 1050
-	orgbPktSetCustomMode          = 1100
-	orgbPktUpdateMode             = 1101
-)
 
 type KeyboardInfo struct {
 	DevIdx      int             `json:"dev_idx"`
@@ -86,7 +45,7 @@ type KeyboardInfo struct {
 	LayoutTag   string          `json:"layout_tag"`
 	HasDirect   bool            `json:"has_direct"`
 	HasKeyboard bool            `json:"has_keyboard"`
-	StaticMode  *modeMeta       `json:"-"`
+	StaticMode  *ModeMeta       `json:"-"`
 	Grid        []int           `json:"grid"`
 	LEDNames    []string        `json:"led_names"`
 	Cells       []KeyCell       `json:"cells"`
@@ -95,25 +54,36 @@ type KeyboardInfo struct {
 	Connected   bool            `json:"connected"`
 }
 
-type OpenRGBClient struct {
-	mu            sync.Mutex
-	conn          net.Conn
-	info          KeyboardInfo
-	syncTargets   []SyncTarget
-	preferredKB   string
-	knownKBs      map[string]bool
-	hasSeenScan   bool
-	listUpdatedAt time.Time
+type Client struct {
+	mu              sync.Mutex
+	conn            net.Conn
+	info            KeyboardInfo
+	syncTargets     []SyncTarget
+	mouseTargets    []SyncTarget
+	mouseInfo       mouse.Info
+	mouseStaticGate mouse.RateGate
+	preferredKB     string
+	preferredMouse  string
+	knownKBs        map[string]bool
+	hasSeenScan     bool
+	listUpdatedAt   time.Time
 }
 
-func NewOpenRGBClient() *OpenRGBClient {
-	return &OpenRGBClient{
+func NewClient() *Client {
+	return &Client{
 		info:     KeyboardInfo{DevIdx: -1},
 		knownKBs: make(map[string]bool),
 	}
 }
 
-func (c *OpenRGBClient) SetPreferredKeyboard(name string) {
+// SetInfoForTest injects a mock KeyboardInfo in unit tests without opening a live TCP socket.
+func (c *Client) SetInfoForTest(kb KeyboardInfo) {
+	c.mu.Lock()
+	c.info = kb
+	c.mu.Unlock()
+}
+
+func (c *Client) SetPreferredKeyboard(name string) {
 	c.mu.Lock()
 	changed := c.preferredKB != name
 	c.preferredKB = name
@@ -121,17 +91,37 @@ func (c *OpenRGBClient) SetPreferredKeyboard(name string) {
 		_ = c.conn.Close()
 		c.conn = nil
 		c.info.Connected = false
+		c.mouseInfo.Connected = false
 	}
 	c.mu.Unlock()
 }
 
-func (c *OpenRGBClient) Info() KeyboardInfo {
+func (c *Client) SetPreferredMouse(name string) {
+	c.mu.Lock()
+	changed := c.preferredMouse != name
+	c.preferredMouse = name
+	if changed && c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+		c.info.Connected = false
+		c.mouseInfo.Connected = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) Info() KeyboardInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.info
 }
 
-func (c *OpenRGBClient) Close() {
+func (c *Client) MouseInfo() mouse.Info {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mouseInfo
+}
+
+func (c *Client) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn != nil {
@@ -139,12 +129,14 @@ func (c *OpenRGBClient) Close() {
 		c.conn = nil
 	}
 	c.info.Connected = false
+	c.mouseInfo.Connected = false
+	c.mouseStaticGate.Reset()
 	c.listUpdatedAt = time.Time{}
 }
 
 // ConsumeDeviceListUpdate returns true once OpenRGB's asynchronous NET_PACKET_ID_DEVICE_LIST_UPDATED
 // notifications have settled for at least 450ms (e.g. after an external rescan in the OpenRGB GUI).
-func (c *OpenRGBClient) ConsumeDeviceListUpdate() bool {
+func (c *Client) ConsumeDeviceListUpdate() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.listUpdatedAt.IsZero() || time.Since(c.listUpdatedAt) < 450*time.Millisecond {
@@ -154,7 +146,7 @@ func (c *OpenRGBClient) ConsumeDeviceListUpdate() bool {
 	return true
 }
 
-func (c *OpenRGBClient) watchConn(conn net.Conn) {
+func (c *Client) watchConn(conn net.Conn) {
 	hdr := make([]byte, 16)
 	for {
 		_ = conn.SetReadDeadline(time.Time{})
@@ -164,6 +156,7 @@ func (c *OpenRGBClient) watchConn(conn net.Conn) {
 				_ = conn.Close()
 				c.conn = nil
 				c.info.Connected = false
+				c.mouseInfo.Connected = false
 			}
 			c.mu.Unlock()
 			return
@@ -174,6 +167,7 @@ func (c *OpenRGBClient) watchConn(conn net.Conn) {
 				_ = conn.Close()
 				c.conn = nil
 				c.info.Connected = false
+				c.mouseInfo.Connected = false
 			}
 			c.mu.Unlock()
 			return
@@ -186,6 +180,7 @@ func (c *OpenRGBClient) watchConn(conn net.Conn) {
 				_ = conn.Close()
 				c.conn = nil
 				c.info.Connected = false
+				c.mouseInfo.Connected = false
 			}
 			c.mu.Unlock()
 			return
@@ -203,67 +198,13 @@ func (c *OpenRGBClient) watchConn(conn net.Conn) {
 				return
 			}
 		}
-		if pktID == orgbPktDeviceListUpdated {
+		if pktID == PktDeviceListUpdated {
 			c.mu.Lock()
 			if c.conn == conn {
 				c.listUpdatedAt = time.Now()
 			}
 			c.mu.Unlock()
 		}
-	}
-}
-
-func sendPkt(conn net.Conn, devIdx uint32, pktID uint32, payload []byte) error {
-	hdr := make([]byte, 16+len(payload))
-	copy(hdr[0:4], "ORGB")
-	binary.LittleEndian.PutUint32(hdr[4:8], devIdx)
-	binary.LittleEndian.PutUint32(hdr[8:12], pktID)
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(len(payload)))
-	copy(hdr[16:], payload)
-	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, err := conn.Write(hdr)
-	return err
-}
-
-func recvPktTimeout(conn net.Conn, timeout time.Duration) (uint32, uint32, []byte, error) {
-	hdr := make([]byte, 16)
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	if _, err := io.ReadFull(conn, hdr); err != nil {
-		return 0, 0, nil, err
-	}
-	if string(hdr[0:4]) != "ORGB" {
-		return 0, 0, nil, errors.New("invalid ORGB magic")
-	}
-	devIdx := binary.LittleEndian.Uint32(hdr[4:8])
-	pktID := binary.LittleEndian.Uint32(hdr[8:12])
-	dlen := binary.LittleEndian.Uint32(hdr[12:16])
-	if dlen > 16*1024*1024 {
-		return 0, 0, nil, errors.New("oversized ORGB packet")
-	}
-	data := make([]byte, dlen)
-	if dlen > 0 {
-		if _, err := io.ReadFull(conn, data); err != nil {
-			return 0, 0, nil, err
-		}
-	}
-	return devIdx, pktID, data, nil
-}
-
-func recvExpectedPkt(conn net.Conn, expectedID uint32, timeout time.Duration) (uint32, []byte, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return 0, nil, io.ErrUnexpectedEOF
-		}
-		devIdx, pktID, data, err := recvPktTimeout(conn, rem)
-		if err != nil {
-			return 0, nil, err
-		}
-		if pktID == orgbPktDeviceListUpdated && expectedID != orgbPktDeviceListUpdated {
-			continue
-		}
-		return devIdx, data, nil
 	}
 }
 
@@ -289,23 +230,23 @@ func waitForOpenRGBReady(addr string, maxWait time.Duration) error {
 		_ = tc.SetNoDelay(true)
 	}
 
-	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio-Wait"), 0)); err != nil {
+	if err := SendPacket(conn, 0, PktSetClientName, append([]byte("KeyWave-Studio-Wait"), 0)); err != nil {
 		return err
 	}
 	vbuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(vbuf, 4)
-	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
+	if err := SendPacket(conn, 0, PktRequestProtocolVersion, vbuf); err != nil {
 		return err
 	}
-	if _, _, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second); err != nil {
+	if _, _, err := recvExpectedPkt(conn, PktRequestProtocolVersion, 3*time.Second); err != nil {
 		return err
 	}
 
 	for time.Now().Before(deadline) {
-		if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
+		if err := SendPacket(conn, 0, PktRequestControllerCount, nil); err != nil {
 			return nil
 		}
-		_, crsp, cerr := recvExpectedPkt(conn, orgbPktRequestControllerCount, 1200*time.Millisecond)
+		_, crsp, cerr := recvExpectedPkt(conn, PktRequestControllerCount, 1200*time.Millisecond)
 		if cerr != nil || len(crsp) < 4 {
 			return nil
 		}
@@ -318,8 +259,8 @@ func waitForOpenRGBReady(addr string, maxWait time.Duration) error {
 		if wait <= 0 {
 			break
 		}
-		_, pktID, _, rerr := recvPktTimeout(conn, wait)
-		if rerr == nil && pktID == orgbPktDeviceListUpdated {
+		_, pktID, _, rerr := RecvPacketTimeout(conn, wait)
+		if rerr == nil && pktID == PktDeviceListUpdated {
 			continue
 		}
 		if count > 0 {
@@ -332,10 +273,10 @@ func waitForOpenRGBReady(addr string, maxWait time.Duration) error {
 // RequestRescan refreshes OpenRGB's hardware device list (restarting openrgb.service cleanly on Linux systemd
 // to drop stale deleted hidraw handles immediately without leaking I2C FDs, or sending SDK v5 packet 140
 // NET_PACKET_ID_REQUEST_RESCAN_DEVICES) and waits for controller registration to finish.
-func (c *OpenRGBClient) RequestRescan(addr string) error {
+func (c *Client) RequestRescan(addr string) error {
 	c.Close()
 
-	if addr == DefaultORGBAddr && rescanPlatformOpenRGB() {
+	if addr == config.DefaultORGBAddr && platform.RescanOpenRGB() {
 		return waitForOpenRGBReady(addr, 10*time.Second)
 	}
 
@@ -348,15 +289,15 @@ func (c *OpenRGBClient) RequestRescan(addr string) error {
 		_ = tc.SetNoDelay(true)
 	}
 
-	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio-Rescan"), 0)); err != nil {
+	if err := SendPacket(conn, 0, PktSetClientName, append([]byte("KeyWave-Studio-Rescan"), 0)); err != nil {
 		return err
 	}
 	vbuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(vbuf, 5)
-	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
+	if err := SendPacket(conn, 0, PktRequestProtocolVersion, vbuf); err != nil {
 		return err
 	}
-	_, vrsp, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second)
+	_, vrsp, err := recvExpectedPkt(conn, PktRequestProtocolVersion, 3*time.Second)
 	if err != nil || len(vrsp) < 4 {
 		return fmt.Errorf("rescan handshake failed: %w", err)
 	}
@@ -365,7 +306,7 @@ func (c *OpenRGBClient) RequestRescan(addr string) error {
 		return errors.New("OpenRGB server protocol < 5 does not support SDK rescan")
 	}
 
-	if err := sendPkt(conn, 0, orgbPktRequestRescanDevices, nil); err != nil {
+	if err := SendPacket(conn, 0, PktRequestRescanDevices, nil); err != nil {
 		return err
 	}
 
@@ -386,19 +327,19 @@ func (c *OpenRGBClient) RequestRescan(addr string) error {
 			break
 		}
 
-		_, pktID, _, rerr := recvPktTimeout(conn, wait)
+		_, pktID, _, rerr := RecvPacketTimeout(conn, wait)
 		if rerr == nil {
-			if pktID == orgbPktDeviceListUpdated {
+			if pktID == PktDeviceListUpdated {
 				sawUpdate = true
 			}
 			continue
 		}
 
 		// Quiet window reached: verify OpenRGB isn't still mid-scan with 0 controllers
-		if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
+		if err := SendPacket(conn, 0, PktRequestControllerCount, nil); err != nil {
 			break
 		}
-		_, crsp, cerr := recvExpectedPkt(conn, orgbPktRequestControllerCount, 1200*time.Millisecond)
+		_, crsp, cerr := recvExpectedPkt(conn, PktRequestControllerCount, 1200*time.Millisecond)
 		if cerr != nil || len(crsp) < 4 {
 			break
 		}
@@ -411,225 +352,6 @@ func (c *OpenRGBClient) RequestRescan(addr string) error {
 	return nil
 }
 
-func readORGBStr(buf []byte, off int) (string, int, error) {
-	if off+2 > len(buf) {
-		return "", off, io.ErrUnexpectedEOF
-	}
-	slen := int(binary.LittleEndian.Uint16(buf[off : off+2]))
-	off += 2
-	if off+slen > len(buf) {
-		return "", off, io.ErrUnexpectedEOF
-	}
-	s := ""
-	if slen > 1 {
-		s = string(buf[off : off+slen-1])
-	}
-	return s, off + slen, nil
-}
-
-func shortKeyLabel(raw string) string {
-	s := strings.TrimPrefix(raw, "Key: ")
-	repl := map[string]string{
-		"Escape":              "ESC",
-		"Print Screen":        "PRT",
-		"Scroll Lock":         "SCR",
-		"Pause/Break":         "PAU",
-		"Caps Lock Indicator": "CAP•",
-		"Game Mode Indicator": "GAM•",
-		"Backspace":           "BKSP",
-		"Insert":              "INS",
-		"Home":                "HOM",
-		"Page Up":             "PGU",
-		"Page Down":           "PGD",
-		"Delete":              "DEL",
-		"End":                 "END",
-		"Num Lock":            "NUM",
-		"Number Pad /":        "/",
-		"Number Pad *":        "*",
-		"Number Pad -":        "-",
-		"Number Pad +":        "+",
-		"Number Pad Enter":    "ENT",
-		"Number Pad .":        ".",
-		"Number Pad 0":        "0",
-		"Number Pad 1":        "1",
-		"Number Pad 2":        "2",
-		"Number Pad 3":        "3",
-		"Number Pad 4":        "4",
-		"Number Pad 5":        "5",
-		"Number Pad 6":        "6",
-		"Number Pad 7":        "7",
-		"Number Pad 8":        "8",
-		"Number Pad 9":        "9",
-		"Caps Lock":           "CAPS",
-		"Left Shift":          "SHIFT",
-		"Right Shift":         "SHIFT",
-		"Left Control":        "CTRL",
-		"Right Control":       "CTRL",
-		"Left Windows":        "SUPER",
-		"Right Windows":       "SUPER",
-		"Left Alt":            "ALT",
-		"Right Alt":           "ALTGR",
-		"Right Fn":            "FN",
-		"Fn":                  "FN",
-		"Menu":                "MENU",
-		"Space":               "SPACE",
-		"Enter":               "ENTER",
-		"ISO Enter":           "ENTER",
-		"ANSI Enter":          "ENTER",
-		"Tab":                 "TAB",
-		"\\ (ISO)":            "\\",
-		"\\ (ANSI)":           "\\",
-		"Up Arrow":            "↑",
-		"Down Arrow":          "↓",
-		"Left Arrow":          "←",
-		"Right Arrow":         "→",
-	}
-	if v, ok := repl[s]; ok {
-		return v
-	}
-	if len(s) > 6 {
-		return strings.ToUpper(s[:6])
-	}
-	return strings.ToUpper(s)
-}
-
-func classifyLayout(rows, cols, numLEDs int, hasMatrix, hasDirect bool) string {
-	if !hasDirect {
-		return fmt.Sprintf("Hardware Static (%d LED)", max(1, numLEDs))
-	}
-	if !hasMatrix {
-		if numLEDs <= 1 {
-			return "Single-Zone RGB"
-		}
-		if numLEDs <= 12 {
-			return fmt.Sprintf("%d-Zone RGB", numLEDs)
-		}
-		return fmt.Sprintf("Linear Array (%d×%d)", rows, cols)
-	}
-	switch {
-	case cols >= 20:
-		return fmt.Sprintf("Full-Size (%d×%d)", rows, cols)
-	case cols >= 18:
-		return fmt.Sprintf("TKL / 1800 (%d×%d)", rows, cols)
-	case cols >= 16 && rows >= 6:
-		return fmt.Sprintf("75%% Compact (%d×%d)", rows, cols)
-	case rows == 5 && cols >= 15:
-		if cols >= 16 {
-			return fmt.Sprintf("65%% Compact (%d×%d)", rows, cols)
-		}
-		return fmt.Sprintf("60%% Compact (%d×%d)", rows, cols)
-	case rows <= 4:
-		return fmt.Sprintf("40%% / Ortho (%d×%d)", rows, cols)
-	default:
-		return fmt.Sprintf("Matrix (%d×%d)", rows, cols)
-	}
-}
-
-// buildUniversalCells derives multi-unit physical keycap spans automatically from any OpenRGB matrix_map,
-// or synthesizes a clean virtual grid when a keyboard lacks a 2D matrix_map (multi-zone / single-zone boards).
-func buildUniversalCells(matH, matW, numLEDs int, grid []int, ledNames []string) (int, int, []int, []KeyCell) {
-	if len(grid) == 0 || matH <= 0 || matW <= 0 {
-		// Synthesize virtual grid for zone-based or single-zone keyboards
-		n := max(1, numLEDs)
-		if n <= 10 {
-			matH = 1
-			matW = n
-		} else {
-			matW = min(21, max(8, int(math.Ceil(math.Sqrt(float64(n)*3.2)))))
-			matH = int(math.Ceil(float64(n) / float64(matW)))
-		}
-		grid = make([]int, matH*matW)
-		for i := range grid {
-			if i < n {
-				grid[i] = i
-			} else {
-				grid[i] = -1
-			}
-		}
-	}
-
-	var cells []KeyCell
-	claimed := make([]bool, matH*matW)
-
-	for r := 0; r < matH; r++ {
-		for col := 0; col < matW; col++ {
-			led := grid[r*matW+col]
-			if led < 0 || led >= max(1, numLEDs) {
-				continue
-			}
-			lbl := ""
-			if led < len(ledNames) {
-				lbl = shortKeyLabel(ledNames[led])
-			} else if numLEDs <= 10 {
-				lbl = fmt.Sprintf("Z%d", led+1)
-			}
-
-			cStart := col
-			cSpan := 1
-			rStart := r
-			rSpan := 1
-
-			// Auto-detect wide horizontal keys (Spacebar, Shifts, Backspace, Numpad 0) from adjacent empty (-1) slots
-			if lbl == "SPACE" {
-				left := col
-				for left > 0 && grid[r*matW+left-1] == -1 && !claimed[r*matW+left-1] {
-					left--
-				}
-				right := col
-				for right+1 < matW && grid[r*matW+right+1] == -1 && !claimed[r*matW+right+1] {
-					right++
-				}
-				// Clamp spacebar to reasonable physical width (max 7u)
-				if col-left > 3 {
-					left = col - 3
-				}
-				if right-col > 3 {
-					right = col + 3
-				}
-				cStart = left
-				cSpan = max(1, right-left+1)
-			} else if lbl == "SHIFT" || lbl == "BKSP" || lbl == "CAPS" || lbl == "TAB" || (r == matH-1 && lbl == "0" && col >= matW-5) {
-				if col+1 < matW && grid[r*matW+col+1] == -1 && !claimed[r*matW+col+1] {
-					cSpan = 2
-				} else if lbl == "SHIFT" && col > 0 && grid[r*matW+col-1] == -1 && !claimed[r*matW+col-1] {
-					cStart = col - 1
-					cSpan = 2
-				}
-			} else if (lbl == "+" || lbl == "ENT") && col == matW-1 && r+1 < matH && grid[(r+1)*matW+col] == -1 && !claimed[(r+1)*matW+col] {
-				// Tall 2u Numpad '+' and 'Enter' keys
-				rSpan = 2
-			} else if lbl == "ENTER" && r > 0 && grid[(r-1)*matW+col] == -1 && !claimed[(r-1)*matW+col] {
-				// Tall 2u ISO Enter key
-				rStart = r - 1
-				rSpan = 2
-			}
-
-			for rr := rStart; rr < rStart+rSpan; rr++ {
-				for cc := cStart; cc < cStart+cSpan; cc++ {
-					claimed[rr*matW+cc] = true
-				}
-			}
-
-			spanCols := make([]int, 0, cSpan)
-			for sc := cStart; sc < cStart+cSpan; sc++ {
-				spanCols = append(spanCols, sc)
-			}
-
-			cells = append(cells, KeyCell{
-				Row:     rStart,
-				Col:     cStart,
-				RowSpan: rSpan,
-				ColSpan: cSpan,
-				LED:     led,
-				Label:   lbl,
-				Span:    spanCols,
-			})
-		}
-	}
-
-	return matH, matW, grid, cells
-}
-
 type parsedDevice struct {
 	idx        int
 	devType    int
@@ -639,12 +361,12 @@ type parsedDevice struct {
 	matW       int
 	hasMatrix  bool
 	hasDirect  bool
-	staticMode *modeMeta
+	staticMode *ModeMeta
 	grid       []int
 	ledNames   []string
 }
 
-func (c *OpenRGBClient) Connect(addr string) error {
+func (c *Client) Connect(addr string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -662,17 +384,17 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		_ = tc.SetNoDelay(true)
 	}
 
-	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio"), 0)); err != nil {
+	if err := SendPacket(conn, 0, PktSetClientName, append([]byte("KeyWave-Studio"), 0)); err != nil {
 		_ = conn.Close()
 		return err
 	}
 	vbuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(vbuf, 4)
-	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
+	if err := SendPacket(conn, 0, PktRequestProtocolVersion, vbuf); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	_, vrsp, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second)
+	_, vrsp, err := recvExpectedPkt(conn, PktRequestProtocolVersion, 3*time.Second)
 	if err != nil || len(vrsp) < 4 {
 		_ = conn.Close()
 		return fmt.Errorf("protocol handshake failed: %w", err)
@@ -682,11 +404,11 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		proto = 4
 	}
 
-	if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
+	if err := SendPacket(conn, 0, PktRequestControllerCount, nil); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	_, crsp, err := recvExpectedPkt(conn, orgbPktRequestControllerCount, 3*time.Second)
+	_, crsp, err := recvExpectedPkt(conn, PktRequestControllerCount, 3*time.Second)
 	if err != nil || len(crsp) < 4 {
 		_ = conn.Close()
 		return fmt.Errorf("controller count failed: %w", err)
@@ -697,11 +419,11 @@ func (c *OpenRGBClient) Connect(addr string) error {
 	for idx := 0; idx < count; idx++ {
 		pbuf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(pbuf, proto)
-		if err := sendPkt(conn, uint32(idx), orgbPktRequestControllerData, pbuf); err != nil {
+		if err := SendPacket(conn, uint32(idx), PktRequestControllerData, pbuf); err != nil {
 			_ = conn.Close()
 			return err
 		}
-		_, buf, err := recvExpectedPkt(conn, orgbPktRequestControllerData, 3*time.Second)
+		_, buf, err := recvExpectedPkt(conn, PktRequestControllerData, 3*time.Second)
 		if err != nil || len(buf) < 16 {
 			continue
 		}
@@ -735,7 +457,7 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		numModes := int(binary.LittleEndian.Uint16(buf[off : off+2]))
 		off += 6
 		hasDirect := false
-		var staticMeta *modeMeta
+		var staticMeta *ModeMeta
 		for m := 0; m < numModes; m++ {
 			mname, nextOff, err := readORGBStr(buf, off)
 			if err != nil || nextOff+50 > len(buf) {
@@ -743,7 +465,7 @@ func (c *OpenRGBClient) Connect(addr string) error {
 				break
 			}
 			off = nextOff
-			meta := &modeMeta{
+			meta := &ModeMeta{
 				Index:      m,
 				Value:      int32(binary.LittleEndian.Uint32(buf[off : off+4])),
 				Flags:      binary.LittleEndian.Uint32(buf[off+4 : off+8]),
@@ -939,28 +661,65 @@ func (c *OpenRGBClient) Connect(addr string) error {
 
 	var syncTargets []SyncTarget
 	var syncNames []string
+	var allMice []SyncTarget
+	var mouseNames []string
 	for i := range devices {
 		d := &devices[i]
 		if d.idx == chosen.idx {
 			continue
 		}
 		if d.hasDirect || d.staticMode != nil {
-			syncTargets = append(syncTargets, SyncTarget{
+			tgt := SyncTarget{
 				DevIdx:     d.idx,
 				Name:       d.name,
 				NumLEDs:    d.numLEDs,
 				HasDirect:  d.hasDirect,
 				StaticMode: d.staticMode,
-			})
-			syncNames = append(syncNames, d.name)
+			}
+			if isOpenRGBMouse(d.devType, d.name) {
+				allMice = append(allMice, tgt)
+				mouseNames = append(mouseNames, d.name)
+			} else {
+				syncTargets = append(syncTargets, tgt)
+				syncNames = append(syncNames, d.name)
+			}
 			if d.hasDirect {
-				_ = sendPkt(conn, uint32(d.idx), orgbPktSetCustomMode, nil)
+				_ = SendPacket(conn, uint32(d.idx), PktSetCustomMode, nil)
 			}
 		}
 	}
 
+	var chosenMouse *SyncTarget
+	for i := range allMice {
+		m := &allMice[i]
+		if c.preferredMouse != "" && strings.EqualFold(m.Name, c.preferredMouse) {
+			chosenMouse = m
+			break
+		}
+		if chosenMouse == nil || (!chosenMouse.HasDirect && m.HasDirect) {
+			chosenMouse = m
+		}
+	}
+	if chosenMouse != nil {
+		c.mouseTargets = []SyncTarget{*chosenMouse}
+		c.mouseInfo = mouse.Info{
+			Connected:      true,
+			Detected:       true,
+			Name:           chosenMouse.Name,
+			Backend:        "openrgb",
+			NumLEDs:        max(1, chosenMouse.NumLEDs),
+			HasDirect:      chosenMouse.HasDirect,
+			SupportsHWGrad: false,
+			Mice:           mouseNames,
+		}
+	} else {
+		c.mouseTargets = nil
+		c.mouseInfo = mouse.Info{}
+	}
+	c.mouseStaticGate.Reset()
+
 	if chosen.hasDirect {
-		if err := sendPkt(conn, uint32(chosen.idx), orgbPktSetCustomMode, nil); err != nil {
+		if err := SendPacket(conn, uint32(chosen.idx), PktSetCustomMode, nil); err != nil {
 			_ = conn.Close()
 			return err
 		}
@@ -992,44 +751,7 @@ func (c *OpenRGBClient) Connect(addr string) error {
 	return nil
 }
 
-func buildUpdateModePayload(m *modeMeta, col RGB) []byte {
-	nameBytes := []byte("Static\x00")
-	numCols := max(1, m.NumColors)
-	if m.ColorMode != 2 {
-		numCols = 0
-	}
-	totalLen := 4 + 4 + 2 + len(nameBytes) + 48 + 2 + 4*numCols
-	buf := make([]byte, totalLen)
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(totalLen))
-	binary.LittleEndian.PutUint32(buf[4:8], uint32(m.Index))
-	binary.LittleEndian.PutUint16(buf[8:10], uint16(len(nameBytes)))
-	copy(buf[10:10+len(nameBytes)], nameBytes)
-	off := 10 + len(nameBytes)
-	binary.LittleEndian.PutUint32(buf[off:off+4], uint32(m.Value))
-	binary.LittleEndian.PutUint32(buf[off+4:off+8], m.Flags)
-	binary.LittleEndian.PutUint32(buf[off+8:off+12], m.SpeedMin)
-	binary.LittleEndian.PutUint32(buf[off+12:off+16], m.SpeedMax)
-	binary.LittleEndian.PutUint32(buf[off+16:off+20], m.BrightMin)
-	binary.LittleEndian.PutUint32(buf[off+20:off+24], m.BrightMax)
-	binary.LittleEndian.PutUint32(buf[off+24:off+28], m.ColorsMin)
-	binary.LittleEndian.PutUint32(buf[off+28:off+32], m.ColorsMax)
-	binary.LittleEndian.PutUint32(buf[off+32:off+36], m.Speed)
-	binary.LittleEndian.PutUint32(buf[off+36:off+40], m.Brightness)
-	binary.LittleEndian.PutUint32(buf[off+40:off+44], m.Direction)
-	binary.LittleEndian.PutUint32(buf[off+44:off+48], m.ColorMode)
-	off += 48
-	binary.LittleEndian.PutUint16(buf[off:off+2], uint16(numCols))
-	off += 2
-	for i := 0; i < numCols; i++ {
-		buf[off+i*4] = col.R
-		buf[off+i*4+1] = col.G
-		buf[off+i*4+2] = col.B
-		buf[off+i*4+3] = 0
-	}
-	return buf
-}
-
-func (c *OpenRGBClient) UpdateKeyboardLEDs(leds []RGB, syncColor *RGB) error {
+func (c *Client) UpdateKeyboardLEDs(leds []colorutil.RGB, syncColor *colorutil.RGB) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil || !c.info.Connected || c.info.DevIdx < 0 {
@@ -1048,7 +770,7 @@ func (c *OpenRGBClient) UpdateKeyboardLEDs(leds []RGB, syncColor *RGB) error {
 			buf[off+2] = col.B
 			buf[off+3] = 0
 		}
-		if err := sendPkt(c.conn, uint32(c.info.DevIdx), 1050, buf); err != nil {
+		if err := SendPacket(c.conn, uint32(c.info.DevIdx), PktUpdateLEDs, buf); err != nil {
 			_ = c.conn.Close()
 			c.conn = nil
 			c.info.Connected = false
@@ -1057,7 +779,7 @@ func (c *OpenRGBClient) UpdateKeyboardLEDs(leds []RGB, syncColor *RGB) error {
 	} else if c.info.StaticMode != nil && len(leds) > 0 {
 		// Hardware Static fallback for budget single-zone keyboards without Direct mode
 		payload := buildUpdateModePayload(c.info.StaticMode, leds[0])
-		if err := sendPkt(c.conn, uint32(c.info.DevIdx), 1101, payload); err != nil {
+		if err := SendPacket(c.conn, uint32(c.info.DevIdx), PktUpdateMode, payload); err != nil {
 			_ = c.conn.Close()
 			c.conn = nil
 			c.info.Connected = false
@@ -1078,9 +800,59 @@ func (c *OpenRGBClient) UpdateKeyboardLEDs(leds []RGB, syncColor *RGB) error {
 					abuf[off+1] = syncColor.G
 					abuf[off+2] = syncColor.B
 				}
-				_ = sendPkt(c.conn, uint32(tgt.DevIdx), 1050, abuf)
+				_ = SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateLEDs, abuf)
 			} else if tgt.StaticMode != nil {
-				_ = sendPkt(c.conn, uint32(tgt.DevIdx), 1101, buildUpdateModePayload(tgt.StaticMode, *syncColor))
+				_ = SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateMode, buildUpdateModePayload(tgt.StaticMode, *syncColor))
+			}
+		}
+	}
+	return nil
+}
+
+func isOpenRGBMouse(devType int, name string) bool {
+	if devType == 6 { // OpenRGB DEVICE_TYPE_MOUSE
+		return true
+	}
+	if devType == 7 { // OpenRGB DEVICE_TYPE_MOUSEMAT -> stays in Peripheral/Aura Sync
+		return false
+	}
+	low := strings.ToLower(name)
+	return strings.Contains(low, "mouse") && !strings.Contains(low, "mat") && !strings.Contains(low, "pad")
+}
+
+// UpdateMouseLEDs streams multi-LED spatial gradients to OpenRGB Direct-mode mice at 30 FPS
+// (or rate-limited Static updates to non-Direct OpenRGB mice), decoupled from AuraSync.
+func (c *Client) UpdateMouseLEDs(zones []colorutil.RGB, fallbackCol colorutil.RGB, parked bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil || !c.info.Connected || len(c.mouseTargets) == 0 {
+		return nil
+	}
+
+	for _, tgt := range c.mouseTargets {
+		if tgt.HasDirect && tgt.NumLEDs > 0 {
+			mapped := colorutil.ResampleZones(zones, tgt.NumLEDs, fallbackCol)
+			an := len(mapped)
+			abuf := make([]byte, 6+4*an)
+			binary.LittleEndian.PutUint32(abuf[0:4], uint32(6+4*an))
+			binary.LittleEndian.PutUint16(abuf[4:6], uint16(an))
+			for i, col := range mapped {
+				off := 6 + i*4
+				abuf[off] = col.R
+				abuf[off+1] = col.G
+				abuf[off+2] = col.B
+			}
+			if err := SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateLEDs, abuf); err != nil {
+				_ = c.conn.Close()
+				c.conn = nil
+				c.info.Connected = false
+				c.mouseInfo.Connected = false
+				return err
+			}
+		} else if tgt.StaticMode != nil {
+			send, _, _ := c.mouseStaticGate.Evaluate(time.Now(), fallbackCol, false, parked)
+			if send {
+				_ = SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateMode, buildUpdateModePayload(tgt.StaticMode, fallbackCol))
 			}
 		}
 	}

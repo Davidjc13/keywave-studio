@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
-)
 
-const (
-	DefaultORGBAddr   = "127.0.0.1:6742"
-	DefaultStudioAddr = "127.0.0.1:18742"
+	"github.com/Davidjc13/keywave-studio/internal/config"
+	"github.com/Davidjc13/keywave-studio/internal/platform"
+	"github.com/Davidjc13/keywave-studio/internal/server"
+	"github.com/Davidjc13/keywave-studio/internal/webview"
 )
 
 func daemonAlive(baseURL string) bool {
@@ -30,7 +31,7 @@ func ensureDaemonRunning(baseURL, orgbAddr, listenAddr string) {
 		return
 	}
 	exe, _ := os.Executable()
-	startPlatformServices(exe, orgbAddr, listenAddr)
+	platform.StartServices(exe, orgbAddr, listenAddr)
 	for i := 0; i < 30; i++ {
 		if daemonAlive(baseURL) {
 			return
@@ -60,17 +61,20 @@ func main() {
 	rescanFlag := flag.Bool("rescan", false, "Rescan USB/HID buses for newly connected keyboards")
 	cycleFlag := flag.Bool("cycle", false, "Cycle to the next lighting mode")
 	deviceFlag := flag.String("device", "", "Select target OpenRGB keyboard name")
-	modeFlag := flag.String("mode", "", "Set lighting mode (music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
+	modeFlag := flag.String("mode", "", "Set lighting mode (music, pulse, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
 	paletteFlag := flag.String("palette", "", "Set palette (sunset-twilight, cyberpunk, aurora, baldurs-gate, synthwave, cachy-emerald)")
-	waveStyleFlag := flag.String("wave-style", "", "Set music wave style (area, line, osc)")
+	waveStyleFlag := flag.String("wave-style", "", "Set music wave style (area, line, osc, pulse)")
+	mouseWaveFlag := flag.String("mouse-wave", "", "Control mouse RGB music wave (on, off, toggle)")
+	mouseStyleFlag := flag.String("mouse-style", "", "Set mouse RGB wave style (spectrum, vu, pulse, follow)")
+	mouseColorsFlag := flag.String("mouse-colors", "", "Set mouse color mode ('sync', 'custom', or '#Low,#Mid,#Peak')")
 	gamePresetFlag := flag.String("game-preset", "", "Load a custom game preset or built-in template (fps, bg3, coder)")
 	brightFlag := flag.Float64("brightness", -1, "Set master brightness / intensity (0-100)")
-	orgbAddr := flag.String("openrgb", DefaultORGBAddr, "OpenRGB SDK server address")
-	listenAddr := flag.String("listen", DefaultStudioAddr, "KeyWave Studio local HTTP/SSE listen address")
+	orgbAddr := flag.String("openrgb", config.DefaultORGBAddr, "OpenRGB SDK server address")
+	listenAddr := flag.String("listen", config.DefaultStudioAddr, "KeyWave Studio local HTTP/SSE listen address")
 	flag.Parse()
 
 	if *daemonFlag {
-		daemon := NewStudioDaemon(*orgbAddr, *listenAddr)
+		daemon := server.NewDaemon(*orgbAddr, *listenAddr)
 		if err := daemon.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "keywave-studio daemon error: %v\n", err)
 			os.Exit(1)
@@ -109,12 +113,12 @@ func main() {
 			fmt.Fprintf(os.Stderr, "game preset load failed: %v\n", err)
 			os.Exit(1)
 		}
-		if *deviceFlag == "" && *modeFlag == "" && *paletteFlag == "" && *waveStyleFlag == "" && *brightFlag < 0 {
+		if *deviceFlag == "" && *modeFlag == "" && *paletteFlag == "" && *waveStyleFlag == "" && *mouseWaveFlag == "" && *mouseStyleFlag == "" && *mouseColorsFlag == "" && *brightFlag < 0 {
 			return
 		}
 	}
 
-	if *deviceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *waveStyleFlag != "" || *brightFlag >= 0 {
+	if *deviceFlag != "" || *modeFlag != "" || *paletteFlag != "" || *waveStyleFlag != "" || *mouseWaveFlag != "" || *mouseStyleFlag != "" || *mouseColorsFlag != "" || *brightFlag >= 0 {
 		patch := map[string]any{}
 		if *deviceFlag != "" {
 			patch["device_name"] = *deviceFlag
@@ -127,6 +131,44 @@ func main() {
 		}
 		if *waveStyleFlag != "" {
 			patch["wave_style"] = *waveStyleFlag
+			if *modeFlag == "" {
+				patch["mode"] = "music"
+			}
+		}
+		if *mouseWaveFlag != "" {
+			switch strings.ToLower(strings.TrimSpace(*mouseWaveFlag)) {
+			case "on", "true", "1", "enable", "enabled":
+				patch["mouse_enabled"] = true
+			case "off", "false", "0", "disable", "disabled":
+				patch["mouse_enabled"] = false
+			case "toggle":
+				patch["mouse_toggle"] = true
+			}
+		}
+		if *mouseStyleFlag != "" {
+			patch["mouse_style"] = strings.ToLower(strings.TrimSpace(*mouseStyleFlag))
+			if *mouseWaveFlag == "" {
+				patch["mouse_enabled"] = true
+			}
+		}
+		if *mouseColorsFlag != "" {
+			raw := strings.TrimSpace(*mouseColorsFlag)
+			low := strings.ToLower(raw)
+			if low == "sync" || low == "custom" {
+				patch["mouse_color_mode"] = low
+			} else {
+				parts := strings.Split(raw, ",")
+				patch["mouse_color_mode"] = "custom"
+				if len(parts) >= 1 && strings.HasPrefix(strings.TrimSpace(parts[0]), "#") {
+					patch["mouse_primary"] = strings.TrimSpace(parts[0])
+				}
+				if len(parts) >= 2 && strings.HasPrefix(strings.TrimSpace(parts[1]), "#") {
+					patch["mouse_secondary"] = strings.TrimSpace(parts[1])
+				}
+				if len(parts) >= 3 && strings.HasPrefix(strings.TrimSpace(parts[2]), "#") {
+					patch["mouse_accent"] = strings.TrimSpace(parts[2])
+				}
+			}
 		}
 		if *brightFlag >= 0 {
 			patch["brightness"] = *brightFlag
@@ -138,5 +180,5 @@ func main() {
 		return
 	}
 
-	OpenNativeWindow(baseURL + "/")
+	webview.OpenNativeWindow(baseURL + "/")
 }

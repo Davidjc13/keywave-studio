@@ -6,14 +6,17 @@
 $ErrorActionPreference = "Stop"
 
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoDir    = Split-Path -Parent $ScriptDir
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\KeyWaveStudio"
 $TargetExe  = Join-Path $InstallDir "keywave-studio.exe"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $CandidateExes = @(
-    (Join-Path $ScriptDir "keywave-studio.exe"),
-    (Join-Path $ScriptDir "dist\keywave-studio-windows-amd64.exe")
+    (Join-Path $RepoDir "bin\keywave-studio.exe"),
+    (Join-Path $RepoDir "dist\keywave-studio-windows-amd64.exe"),
+    (Join-Path $RepoDir "keywave-studio.exe"),
+    (Join-Path $ScriptDir "keywave-studio.exe")
 )
 
 $SourceExe = $CandidateExes | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -21,9 +24,9 @@ $SourceExe = $CandidateExes | Where-Object { Test-Path $_ } | Select-Object -Fir
 if (-not $SourceExe) {
     if (Get-Command go -ErrorAction SilentlyContinue) {
         Write-Host "[keywave] Building keywave-studio.exe from Go source..." -ForegroundColor Cyan
-        Push-Location $ScriptDir
+        Push-Location $RepoDir
         $env:CGO_ENABLED = "0"
-        go build -ldflags="-s -w -H=windowsgui" -o $TargetExe .
+        go build -trimpath -ldflags="-s -w -H=windowsgui" -o $TargetExe .\cmd\keywave-studio
         Pop-Location
     } else {
         throw "Could not find prebuilt keywave-studio.exe (or Go compiler to build it)."

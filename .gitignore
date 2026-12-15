@@ -1,4 +1,6 @@
-keywave-studio
-dist/
+/bin/
+/dist/
+/keywave-studio
+*.exe
 *.o
 *.so

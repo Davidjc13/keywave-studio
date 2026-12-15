@@ -2,6 +2,7 @@
 Description=OpenRGB Headless Lighting SDK Server
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
