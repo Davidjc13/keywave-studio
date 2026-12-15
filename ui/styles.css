@@ -118,6 +118,22 @@ body {
   gap: 6px;
   color: var(--text);
 }
+.topbar-audio-select {
+  background: transparent;
+  color: var(--gold);
+  border: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 185px;
+  outline: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.topbar-audio-select option {
+  background: #161326;
+  color: var(--text);
+}
 .dot {
   width: 8px;
   height: 8px;
@@ -338,7 +354,7 @@ body {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: 9px;
   background: rgba(0, 0, 0, 0.24);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -353,17 +369,43 @@ body {
   font-size: 10.5px;
   color: var(--muted);
 }
-.audio-active-tag {
+.audio-mode-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.34);
   color: var(--emerald);
+  white-space: nowrap;
+}
+.audio-mode-badge.manual {
+  background: rgba(245, 169, 59, 0.16);
+  border-color: rgba(245, 169, 59, 0.42);
+  color: var(--gold);
+}
+.audio-active-tag {
+  color: var(--text);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 220px;
+  max-width: 195px;
+}
+.audio-src-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 .audio-select {
-  max-width: 225px;
+  max-width: 215px;
   text-overflow: ellipsis;
+}
+.audio-select option {
+  background: #161326;
+  color: var(--text);
 }
 .seg-row {
   display: grid;

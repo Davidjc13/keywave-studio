@@ -376,6 +376,7 @@ func streamDesktopAudio(
 	eng *Engine,
 	stopCh <-chan struct{},
 	sourceCh <-chan struct{},
+	refreshCh <-chan struct{},
 	onChunk func(mono []float64, sampleRate int),
 ) {
 	// Pin goroutine to a single OS thread so COM apartment initialization stays valid across every device reconnect.
@@ -395,7 +396,7 @@ func streamDesktopAudio(
 		default:
 		}
 
-		fastSwitch := runWASAPISession(eng, stopCh, sourceCh, &prevMultiID, onChunk)
+		fastSwitch := runWASAPISession(eng, stopCh, sourceCh, refreshCh, &prevMultiID, onChunk)
 		if fastSwitch {
 			time.Sleep(25 * time.Millisecond)
 		} else {
@@ -403,6 +404,7 @@ func streamDesktopAudio(
 			case <-stopCh:
 				return
 			case <-sourceCh:
+			case <-refreshCh:
 			case <-time.After(450 * time.Millisecond):
 			}
 		}
@@ -413,6 +415,7 @@ func runWASAPISession(
 	eng *Engine,
 	stopCh <-chan struct{},
 	sourceCh <-chan struct{},
+	refreshCh <-chan struct{},
 	prevMultiID *string,
 	onChunk func(mono []float64, sampleRate int),
 ) bool {
@@ -430,7 +433,8 @@ func runWASAPISession(
 	defer comRelease(enumerator)
 
 	endpoints, multiID := enumWindowsRenderEndpoints(enumerator)
-	target, hasTarget := selectAudioEndpoint(endpoints, eng.PreferredSource(), "", false, *prevMultiID)
+	prefID, prefName := eng.PreferredSourceInfo()
+	target, hasTarget := selectAudioEndpoint(endpoints, prefID, "", false, *prevMultiID, prefName)
 	if multiID != "" {
 		*prevMultiID = multiID
 	}
@@ -489,11 +493,14 @@ func runWASAPISession(
 	windowMaxRMS := 0.0
 
 	for {
+		forceRefresh := false
 		select {
 		case <-stopCh:
 			return false
 		case <-sourceCh:
 			return true
+		case <-refreshCh:
+			forceRefresh = true
 		case <-ticker.C:
 		}
 
@@ -564,13 +571,16 @@ func runWASAPISession(
 		// Every ~1s, check for Bluetooth headphone hotplug, default output transitions, or audio playing on another endpoint
 		// even if the old Monitor/NVIDIA endpoint is still emitting silent WASAPI packets!
 		checkTicks++
-		if checkTicks >= TargetFPS {
+		if forceRefresh || checkTicks >= TargetFPS {
 			curHasSignal := windowMaxRMS >= activeStreamRMSThreshold
-			checkTicks = 0
-			windowMaxRMS = 0
+			if checkTicks >= TargetFPS {
+				checkTicks = 0
+				windowMaxRMS = 0
+			}
 
 			eps, mID := enumWindowsRenderEndpoints(enumerator)
-			nextEp, hasNext := selectAudioEndpoint(eps, eng.PreferredSource(), target.ID, curHasSignal, *prevMultiID)
+			pID, pName := eng.PreferredSourceInfo()
+			nextEp, hasNext := selectAudioEndpoint(eps, pID, target.ID, curHasSignal, *prevMultiID, pName)
 			if mID != "" {
 				*prevMultiID = mID
 			}

@@ -155,4 +155,15 @@ func TestSelectAudioEndpointBluetoothSwitching(t *testing.T) {
 	if !ok || ep.ID != btHeadphones.ID {
 		t.Fatalf("expected manual preference to lock onto BT headphones, got %+v", ep)
 	}
+
+	// Case 5: BT headphones were re-paired on Windows (assigned a new endpoint GUID), verify saved friendly name fallback still matches!
+	btRepaired := endpointCandidate{
+		ID:   "{bt-a2dp-new-guid}",
+		Name: "Headphones (WH-1000XM5 Stereo)",
+		Peak: 0.0,
+	}
+	ep, ok = selectAudioEndpoint([]endpointCandidate{nvLoud, btRepaired}, "{old-stale-guid}", nvidia.ID, true, nvidia.ID, "Headphones (WH-1000XM5 Stereo)")
+	if !ok || ep.ID != btRepaired.ID {
+		t.Fatalf("expected friendly name fallback to match re-paired BT headphones, got %+v", ep)
+	}
 }

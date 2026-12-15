@@ -63,14 +63,34 @@ func (d *Daemon) handleRescan(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		errMsg = err.Error()
 	}
+	var audioStatus audio.Status
+	if d.audio != nil {
+		audioStatus = d.audio.Status()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":       kb.Connected,
 		"keyboard": kb,
 		"mouse":    d.activeMouseInfo(),
+		"audio":    audioStatus,
 		"kb_rev":   kbRev,
 		"error":    errMsg,
 	})
+}
+
+func (d *Daemon) handleAudioRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var st audio.Status
+	if d.audio != nil {
+		d.audio.RefreshDevices()
+		time.Sleep(65 * time.Millisecond)
+		st = d.audio.Status()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +107,7 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	var newDev *string
 	var newMouseDev *string
 	var newAudioSrc *string
+	var newAudioName string
 	d.mu.Lock()
 	if v, ok := patch["device_name"].(string); ok {
 		d.cfg.DeviceName = v
@@ -98,8 +119,21 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if v, ok := patch["audio_source"].(string); ok {
 		s := strings.TrimSpace(v)
-		if strings.EqualFold(s, "auto") || strings.EqualFold(s, "default") {
+		if strings.EqualFold(s, "auto") || strings.EqualFold(s, "default") || s == "" {
 			s = ""
+			d.cfg.AudioSourceName = ""
+		} else {
+			if nm, okN := patch["audio_source_name"].(string); okN && strings.TrimSpace(nm) != "" {
+				newAudioName = strings.TrimSpace(nm)
+			} else if d.audio != nil {
+				for _, dev := range d.audio.Status().Devices {
+					if dev.ID == s || strings.EqualFold(dev.Name, s) {
+						newAudioName = dev.Name
+						break
+					}
+				}
+			}
+			d.cfg.AudioSourceName = newAudioName
 		}
 		d.cfg.AudioSource = s
 		newAudioSrc = &s
@@ -234,7 +268,7 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	if d.audio != nil {
 		if newAudioSrc != nil {
-			d.audio.SetPreferredSource(*newAudioSrc)
+			d.audio.SetPreferredSourceWithName(*newAudioSrc, newAudioName)
 		}
 		d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)
 	}

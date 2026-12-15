@@ -87,15 +87,26 @@ func TestAudioSourceConfigSelectionAndResetToAuto(t *testing.T) {
 		subs:  make(map[chan []byte]struct{}),
 	}
 
-	b, _ := json.Marshal(map[string]any{"audio_source": "Headphones (WH-1000XM5 Stereo)"})
+	b, _ := json.Marshal(map[string]any{
+		"audio_source":      "{0.0.0.00000000}.{bt-guid}",
+		"audio_source_name": "Headphones (WH-1000XM5 Stereo)",
+	})
 	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(b))
 	rec := httptest.NewRecorder()
 	d.handleConfig(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/config HTTP %d: %s", rec.Code, rec.Body.String())
 	}
-	if got := d.audio.PreferredSource(); got != "Headphones (WH-1000XM5 Stereo)" {
-		t.Fatalf("expected preferred audio source set, got %q", got)
+	gotSrc, gotName := d.audio.PreferredSourceInfo()
+	if gotSrc != "{0.0.0.00000000}.{bt-guid}" || gotName != "Headphones (WH-1000XM5 Stereo)" {
+		t.Fatalf("expected preferred audio source & name set, got src=%q name=%q", gotSrc, gotName)
+	}
+
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/audio-refresh", nil)
+	recRef := httptest.NewRecorder()
+	d.handleAudioRefresh(recRef, reqRef)
+	if recRef.Code != http.StatusOK {
+		t.Fatalf("POST /api/audio-refresh HTTP %d", recRef.Code)
 	}
 
 	b2, _ := json.Marshal(map[string]any{"audio_source": "auto"})

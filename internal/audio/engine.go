@@ -33,23 +33,27 @@ type DeviceInfo struct {
 }
 
 type Status struct {
-	Preferred string       `json:"preferred"`
-	ActiveID  string       `json:"active_id"`
-	Active    string       `json:"active"`
-	Devices   []DeviceInfo `json:"devices"`
-	Rev       uint64       `json:"rev"`
+	Preferred     string       `json:"preferred"`
+	PreferredName string       `json:"preferred_name,omitempty"`
+	ManualLocked  bool         `json:"manual_locked"`
+	ActiveID      string       `json:"active_id"`
+	Active        string       `json:"active"`
+	Devices       []DeviceInfo `json:"devices"`
+	Rev           uint64       `json:"rev"`
 }
 
 type Engine struct {
-	mu       sync.Mutex
-	cols     int
-	snap     Snapshot
-	sens     float64
-	decaySpd float64
-	prefSrc  string
-	status   Status
-	sourceCh chan struct{}
-	stopCh   chan struct{}
+	mu        sync.Mutex
+	cols      int
+	snap      Snapshot
+	sens      float64
+	decaySpd  float64
+	prefSrc   string
+	prefName  string
+	status    Status
+	sourceCh  chan struct{}
+	refreshCh chan struct{}
+	stopCh    chan struct{}
 }
 
 func NewEngine(cols int) *Engine {
@@ -57,11 +61,12 @@ func NewEngine(cols int) *Engine {
 		cols = 21
 	}
 	ae := &Engine{
-		cols:     cols,
-		sens:     1.0,
-		decaySpd: 1.0,
-		sourceCh: make(chan struct{}, 1),
-		stopCh:   make(chan struct{}),
+		cols:      cols,
+		sens:      1.0,
+		decaySpd:  1.0,
+		sourceCh:  make(chan struct{}, 1),
+		refreshCh: make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
 		status: Status{
 			Devices: []DeviceInfo{},
 		},
@@ -78,11 +83,33 @@ func NewEngine(cols int) *Engine {
 }
 
 func (a *Engine) SetPreferredSource(src string) {
+	a.SetPreferredSourceWithName(src, "")
+}
+
+func (a *Engine) SetPreferredSourceWithName(src, friendlyName string) {
 	norm := normalizeSourcePref(src)
+	name := normalizeSourcePref(friendlyName)
+	if norm == "" {
+		name = ""
+	}
 	a.mu.Lock()
-	changed := a.prefSrc != norm
+	// If name wasn't supplied, resolve it from known devices if available
+	if norm != "" && name == "" {
+		for _, d := range a.status.Devices {
+			if d.ID == norm || d.Name == norm {
+				name = d.Name
+				break
+			}
+		}
+	}
+	changed := a.prefSrc != norm || (name != "" && a.prefName != name)
 	a.prefSrc = norm
+	if norm == "" || name != "" {
+		a.prefName = name
+	}
 	a.status.Preferred = norm
+	a.status.PreferredName = a.prefName
+	a.status.ManualLocked = norm != "" && a.matchesManualLocked(a.status.ActiveID, a.status.Active)
 	if changed {
 		a.status.Rev++
 	}
@@ -95,10 +122,39 @@ func (a *Engine) SetPreferredSource(src string) {
 	}
 }
 
+func (a *Engine) RefreshDevices() {
+	select {
+	case a.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
 func (a *Engine) PreferredSource() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.prefSrc
+}
+
+func (a *Engine) PreferredSourceInfo() (string, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prefSrc, a.prefName
+}
+
+func (a *Engine) matchesManualLocked(activeID, activeName string) bool {
+	if a.prefSrc == "" || (activeID == "" && activeName == "") {
+		return false
+	}
+	cands := []endpointCandidate{{ID: activeID, Name: activeName}}
+	if _, ok := matchEndpointPref(cands, a.prefSrc); ok {
+		return true
+	}
+	if a.prefName != "" {
+		if _, ok := matchEndpointPref(cands, a.prefName); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Engine) Status() Status {
@@ -107,11 +163,13 @@ func (a *Engine) Status() Status {
 	devs := make([]DeviceInfo, len(a.status.Devices))
 	copy(devs, a.status.Devices)
 	return Status{
-		Preferred: a.status.Preferred,
-		ActiveID:  a.status.ActiveID,
-		Active:    a.status.Active,
-		Devices:   devs,
-		Rev:       a.status.Rev,
+		Preferred:     a.status.Preferred,
+		PreferredName: a.status.PreferredName,
+		ManualLocked:  a.status.ManualLocked,
+		ActiveID:      a.status.ActiveID,
+		Active:        a.status.Active,
+		Devices:       devs,
+		Rev:           a.status.Rev,
 	}
 }
 
@@ -121,7 +179,20 @@ func (a *Engine) updateStatus(activeID, activeName string, devices []DeviceInfo)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	changed := a.status.ActiveID != activeID || a.status.Active != activeName || len(a.status.Devices) != len(devices)
+	if a.prefSrc != "" && a.prefName == "" {
+		for _, d := range devices {
+			if d.ID == a.prefSrc {
+				a.prefName = d.Name
+				a.status.PreferredName = d.Name
+				break
+			}
+		}
+	}
+	locked := a.matchesManualLocked(activeID, activeName)
+	changed := a.status.ActiveID != activeID ||
+		a.status.Active != activeName ||
+		a.status.ManualLocked != locked ||
+		len(a.status.Devices) != len(devices)
 	if !changed {
 		for i := range devices {
 			if a.status.Devices[i] != devices[i] {
@@ -135,6 +206,7 @@ func (a *Engine) updateStatus(activeID, activeName string, devices []DeviceInfo)
 		copy(cp, devices)
 		a.status.ActiveID = activeID
 		a.status.Active = activeName
+		a.status.ManualLocked = locked
 		a.status.Devices = cp
 		a.status.Rev++
 	}
@@ -280,7 +352,7 @@ func (a *Engine) loop() {
 	waveAgcPeak := 0.18
 	silentFrames := TargetFPS * 5
 
-	streamDesktopAudio(a, a.stopCh, a.sourceCh, func(mono []float64, sampleRate int) {
+	streamDesktopAudio(a, a.stopCh, a.sourceCh, a.refreshCh, func(mono []float64, sampleRate int) {
 		if len(mono) == 0 {
 			return
 		}

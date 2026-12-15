@@ -62,7 +62,7 @@ func NewDaemon(orgbAddr, listenAddr string) *Daemon {
 		listenAddr:  listenAddr,
 	}
 	d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)
-	d.audio.SetPreferredSource(cfg.AudioSource)
+	d.audio.SetPreferredSourceWithName(cfg.AudioSource, cfg.AudioSourceName)
 	d.ambi.SetActive(cfg.Mode == "ambilight")
 	return d
 }
@@ -101,6 +101,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("/api/state", d.handleState)
 	mux.HandleFunc("/api/config", d.handleConfig)
 	mux.HandleFunc("/api/rescan", d.handleRescan)
+	mux.HandleFunc("/api/audio-refresh", d.handleAudioRefresh)
 	mux.HandleFunc("/api/paint", d.handlePaint)
 	mux.HandleFunc("/api/game-preset", d.handleGamePreset)
 	mux.HandleFunc("/api/preset", d.handlePreset)
@@ -174,6 +175,9 @@ func (d *Daemon) RescanDevices() (openrgb.KeyboardInfo, error) {
 		d.mu.Unlock()
 	}()
 
+	if d.audio != nil {
+		d.audio.RefreshDevices()
+	}
 	rescanErr := d.orgb.RequestRescan(d.orgbAddr)
 	connErr := d.orgb.Connect(d.orgbAddr)
 	if connErr != nil {

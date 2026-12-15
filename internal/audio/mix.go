@@ -213,9 +213,33 @@ func normalizeSourcePref(src string) string {
 	return s
 }
 
+func matchEndpointPref(endpoints []endpointCandidate, pref string) (endpointCandidate, bool) {
+	p := normalizeSourcePref(pref)
+	if p == "" {
+		return endpointCandidate{}, false
+	}
+	for _, ep := range endpoints {
+		if ep.ID == p {
+			return ep, true
+		}
+	}
+	for _, ep := range endpoints {
+		if strings.EqualFold(ep.Name, p) {
+			return ep, true
+		}
+	}
+	lowPref := strings.ToLower(p)
+	for _, ep := range endpoints {
+		if strings.Contains(strings.ToLower(ep.Name), lowPref) || strings.Contains(strings.ToLower(ep.ID), lowPref) {
+			return ep, true
+		}
+	}
+	return endpointCandidate{}, false
+}
+
 // selectAudioEndpoint picks the best render endpoint to capture.
-//   - If preferred is set, matches by exact ID, exact Name, or case-insensitive Name substring.
-//     If the preferred device is currently unplugged/offline, falls back gracefully to Smart Auto.
+//   - If preferred (or preferredName fallback) is set, locks onto that manual channel whenever it is connected.
+//     If the preferred device is currently unplugged/offline, falls back gracefully to Smart Auto until it reconnects.
 //   - In Smart Auto (""):
 //     1. Immediately follows a newly changed Windows/Linux default multimedia output (e.g. plugging in BT headphones).
 //     2. If the default output is silent (e.g. Monitor/NVIDIA HDMI) while another active output (e.g. BT headphones
@@ -227,28 +251,18 @@ func selectAudioEndpoint(
 	curID string,
 	curHasSignal bool,
 	prevMultimediaDefID string,
+	preferredName ...string,
 ) (endpointCandidate, bool) {
 	if len(endpoints) == 0 {
 		return endpointCandidate{}, false
 	}
 
-	pref := normalizeSourcePref(preferred)
-	if pref != "" {
-		for _, ep := range endpoints {
-			if ep.ID == pref {
-				return ep, true
-			}
-		}
-		for _, ep := range endpoints {
-			if strings.EqualFold(ep.Name, pref) {
-				return ep, true
-			}
-		}
-		lowPref := strings.ToLower(pref)
-		for _, ep := range endpoints {
-			if strings.Contains(strings.ToLower(ep.Name), lowPref) || strings.Contains(strings.ToLower(ep.ID), lowPref) {
-				return ep, true
-			}
+	if ep, ok := matchEndpointPref(endpoints, preferred); ok {
+		return ep, true
+	}
+	if len(preferredName) > 0 {
+		if ep, ok := matchEndpointPref(endpoints, preferredName[0]); ok {
+			return ep, true
 		}
 	}
 

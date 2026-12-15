@@ -8,6 +8,7 @@ import (
 	"math"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +16,7 @@ func streamDesktopAudio(
 	eng *Engine,
 	stopCh <-chan struct{},
 	sourceCh <-chan struct{},
+	refreshCh <-chan struct{},
 	onChunk func(mono []float64, sampleRate int),
 ) {
 	bytesPerChunk := ChunkFrames * Channels * 4
@@ -30,7 +32,8 @@ func streamDesktopAudio(
 		}
 
 		sinks, defSink := listPulseSinks()
-		target, hasTarget := selectAudioEndpoint(sinks, eng.PreferredSource(), "", false, prevDefID)
+		prefID, prefName := eng.PreferredSourceInfo()
+		target, hasTarget := selectAudioEndpoint(sinks, prefID, "", false, prevDefID, prefName)
 		if defSink != "" {
 			prevDefID = defSink
 		}
@@ -69,19 +72,48 @@ func streamDesktopAudio(
 			continue
 		}
 
+		var recentSignal atomic.Bool
 		abortDone := make(chan struct{})
-		go func() {
-			select {
-			case <-stopCh:
-				_ = cmd.Process.Kill()
-			case <-sourceCh:
-				_ = cmd.Process.Kill()
-			case <-abortDone:
-			}
-		}()
+		go func(activeSink, activeName string) {
+			watchTicker := time.NewTicker(1500 * time.Millisecond)
+			defer watchTicker.Stop()
 
-		sinkCheck := 0
-		windowMaxRMS := 0.0
+			checkSwitch := func() bool {
+				hasSig := recentSignal.Swap(false)
+				nextSinks, nextDef := listPulseSinks()
+				pID, pName := eng.PreferredSourceInfo()
+				nextTarget, ok := selectAudioEndpoint(nextSinks, pID, activeSink, hasSig, prevDefID, pName)
+				if nextDef != "" {
+					prevDefID = nextDef
+				}
+				eng.updateStatus(activeSink, activeName, candidatesToDeviceInfos(nextSinks))
+				return ok && nextTarget.ID != "" && nextTarget.ID != activeSink
+			}
+
+			for {
+				select {
+				case <-stopCh:
+					_ = cmd.Process.Kill()
+					return
+				case <-sourceCh:
+					_ = cmd.Process.Kill()
+					return
+				case <-refreshCh:
+					if checkSwitch() {
+						_ = cmd.Process.Kill()
+						return
+					}
+				case <-watchTicker.C:
+					if checkSwitch() {
+						_ = cmd.Process.Kill()
+						return
+					}
+				case <-abortDone:
+					return
+				}
+			}
+		}(curSink, curName)
+
 		for {
 			if _, err := io.ReadFull(stdout, rawBuf); err != nil {
 				break
@@ -99,34 +131,16 @@ func streamDesktopAudio(
 				sumSq += m * m
 			}
 			rms := math.Sqrt(sumSq / float64(ChunkFrames))
-			if rms > windowMaxRMS {
-				windowMaxRMS = rms
+			if rms >= activeStreamRMSThreshold {
+				recentSignal.Store(true)
 			}
-
-			sinkCheck++
-			if sinkCheck >= TargetFPS*2 {
-				curHasSignal := windowMaxRMS >= activeStreamRMSThreshold
-				sinkCheck = 0
-				windowMaxRMS = 0
-
-				nextSinks, nextDef := listPulseSinks()
-				nextTarget, ok := selectAudioEndpoint(nextSinks, eng.PreferredSource(), curSink, curHasSignal, prevDefID)
-				if nextDef != "" {
-					prevDefID = nextDef
-				}
-				eng.updateStatus(curSink, curName, candidatesToDeviceInfos(nextSinks))
-				if ok && nextTarget.ID != "" && nextTarget.ID != curSink {
-					break
-				}
-			}
-
 			onChunk(monoBuf, SampleRate)
 		}
 
 		close(abortDone)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

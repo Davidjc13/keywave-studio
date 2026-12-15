@@ -28,8 +28,11 @@
         <span class="dot" id="connDot"></span>
         <span id="statusTxt">30 FPS Live</span>
       </div>
-      <div class="pill" id="audioPill" title="Live desktop audio capture level">
-        <span>AUDIO</span>
+      <div class="pill audio-pill" id="audioPill" title="Live desktop audio capture level &amp; output channel selector">
+        <span>🔊</span>
+        <select class="topbar-audio-select" id="topAudioSelect" onchange="switchAudioSourceFromSelect(this)" title="Manually switch audio output channel or leave on Auto">
+          <option value="">✨ Auto Audio</option>
+        </select>
         <div class="vu-track"><div class="vu-fill" id="vuBar"></div></div>
       </div>
       <div class="pill" id="telePill">CPU --% • RAM --% • GPU --°C</div>
@@ -83,12 +86,16 @@
         </div>
         <div class="audio-src-row">
           <div class="audio-src-meta">
-            <span>🔊 Channel:</span>
+            <span class="audio-mode-badge" id="audioModeBadge">✨ Auto</span>
             <span class="audio-active-tag" id="audioActiveName" title="Currently captured audio playback channel">Detecting...</span>
           </div>
-          <select class="dev-select audio-select" id="audioSelect" onchange="switchAudioSource(this.value)" title="Choose which audio output channel Music Wave &amp; Beat Pulse listen to (Auto follows active headphones/speakers)">
-            <option value="">✨ Auto (Follow Active Audio)</option>
-          </select>
+          <div class="audio-src-actions">
+            <select class="dev-select audio-select" id="audioSelect" onchange="switchAudioSourceFromSelect(this)" title="Manually choose which audio output channel Music Wave &amp; Beat Pulse listen to">
+              <option value="">✨ Auto (Follow Active Audio)</option>
+            </select>
+            <button class="tiny-btn" id="btnAudioAuto" onclick="switchAudioSource('', '')" style="display:none;" title="Return to automatic active audio channel tracking">Auto</button>
+            <button class="tiny-btn" id="btnAudioRefresh" onclick="refreshAudioDevices()" title="Refresh available audio output channels">🔄</button>
+          </div>
         </div>
         <div class="seg-row">
           <button class="seg-btn" id="btnWaveArea" onclick="patchCfg({mode:'music', wave_style:'area'})">📊 Area Bars</button>

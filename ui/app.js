@@ -463,38 +463,99 @@ function renderGamePresets(cfg) {
 
 function buildAudioUI(audioInfo, cfg) {
   const sel = document.getElementById("audioSelect");
+  const topSel = document.getElementById("topAudioSelect");
   const activeTag = document.getElementById("audioActiveName");
+  const modeBadge = document.getElementById("audioModeBadge");
+  const btnAuto = document.getElementById("btnAudioAuto");
   const audioPill = document.getElementById("audioPill");
   if (!sel || !activeTag) return;
 
   const pref = (cfg && cfg.audio_source) ? String(cfg.audio_source) : "";
+  const prefName = (cfg && cfg.audio_source_name)
+    || (audioInfo && audioInfo.preferred_name)
+    || pref;
   const devs = (audioInfo && audioInfo.devices) || [];
   const activeName = (audioInfo && audioInfo.active) || "Default Output";
+  const isManual = pref !== "";
+  const manualLocked = !!(audioInfo && audioInfo.manual_locked);
 
   activeTag.textContent = activeName;
-  activeTag.title = `Capturing live audio from: ${activeName}`;
+  activeTag.title = `Currently capturing live audio from: ${activeName}`;
   if (audioPill) {
-    audioPill.title = `Capturing audio from: ${activeName}`;
+    audioPill.title = `${isManual ? "Manual channel" : "Auto-following"}: ${activeName}`;
+  }
+  if (modeBadge) {
+    modeBadge.className = isManual ? "audio-mode-badge manual" : "audio-mode-badge";
+    modeBadge.textContent = isManual ? (manualLocked ? "🔒 Manual" : "⏳ Offline→Auto") : "✨ Auto";
+  }
+  if (btnAuto) {
+    btnAuto.style.display = isManual ? "inline-block" : "none";
   }
 
-  let matchedPref = pref === "";
-  const opts = [`<option value="" ${pref === "" ? "selected" : ""}>✨ Auto (Follow Active Audio)</option>`];
+  let matchedPref = !isManual;
+  const autoWaveLabel = "✨ Auto (Follow Active Audio)";
+  const autoTopLabel = `✨ Auto: ${activeName}`;
+  const waveOpts = [`<option value="" data-name="" ${!isManual ? "selected" : ""}>${escapeHtml(autoWaveLabel)}</option>`];
+  const topOpts = [`<option value="" data-name="" ${!isManual ? "selected" : ""}>${escapeHtml(autoTopLabel)}</option>`];
+
   for (const d of devs) {
     const id = d.id || d.name || "";
-    const isSel = pref !== "" && (pref === id || pref.toLowerCase() === String(d.name || "").toLowerCase());
+    const nm = d.name || id;
+    const isSel = isManual && (
+      pref === id ||
+      pref.toLowerCase() === nm.toLowerCase() ||
+      (prefName && prefName.toLowerCase() === nm.toLowerCase())
+    );
     if (isSel) matchedPref = true;
     const star = d.is_default ? " ★" : "";
-    opts.push(`<option value="${escapeHtml(id)}" ${isSel ? "selected" : ""}>${escapeHtml(d.name || id)}${star}</option>`);
+    const optHtml = `<option value="${escapeHtml(id)}" data-name="${escapeHtml(nm)}" ${isSel ? "selected" : ""}>${escapeHtml(nm + star)}</option>`;
+    waveOpts.push(optHtml);
+    topOpts.push(optHtml);
   }
-  if (!matchedPref && pref !== "") {
-    opts.push(`<option value="${escapeHtml(pref)}" selected>🔌 ${escapeHtml(pref)} (offline)</option>`);
+
+  if (!matchedPref && isManual) {
+    const offlineLbl = `🔌 ${prefName} (offline)`;
+    const offHtml = `<option value="${escapeHtml(pref)}" data-name="${escapeHtml(prefName)}" selected>${escapeHtml(offlineLbl)}</option>`;
+    waveOpts.push(offHtml);
+    topOpts.push(offHtml);
   }
-  sel.innerHTML = opts.join("");
+
+  sel.innerHTML = waveOpts.join("");
+  if (topSel) {
+    topSel.innerHTML = topOpts.join("");
+  }
 }
 
-async function switchAudioSource(src) {
-  await patchCfg({ audio_source: src });
-  setTimeout(refreshState, 160);
+async function switchAudioSourceFromSelect(selEl) {
+  if (!selEl) return;
+  const opt = selEl.options[selEl.selectedIndex];
+  const src = selEl.value || "";
+  const name = (opt && opt.dataset && opt.dataset.name) ? opt.dataset.name : "";
+  await switchAudioSource(src, name);
+}
+
+async function switchAudioSource(src, friendlyName) {
+  await patchCfg({
+    audio_source: src || "",
+    audio_source_name: src ? (friendlyName || "") : ""
+  });
+  setTimeout(refreshState, 120);
+}
+
+async function refreshAudioDevices() {
+  const btn = document.getElementById("btnAudioRefresh");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/audio-refresh", { method: "POST" });
+    if (res.ok && state) {
+      state.audio = await res.json();
+      buildAudioUI(state.audio, state.config);
+    } else {
+      await refreshState();
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function syncControls(cfg) {
