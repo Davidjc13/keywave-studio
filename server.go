@@ -16,6 +16,7 @@ var embeddedUI []byte
 
 type StudioDaemon struct {
 	mu         sync.Mutex
+	rescanMu   sync.Mutex
 	cfg        StudioConfig
 	orgb       *OpenRGBClient
 	audio      *AudioEngine
@@ -24,7 +25,11 @@ type StudioDaemon struct {
 	renderer   *EffectRenderer
 	lastLEDs   []RGB
 	lastSync   RGB
-	saveDirty  bool
+	lastKBName   string
+	kbRev        uint64
+	rescanning   bool
+	unparkFrames int
+	saveDirty    bool
 	subsMu     sync.Mutex
 	subs       map[chan []byte]struct{}
 	orgbAddr   string
@@ -65,11 +70,13 @@ func (d *StudioDaemon) broadcast(payload []byte) {
 func (d *StudioDaemon) Run() error {
 	go d.renderLoop()
 	go d.saveLoop()
+	go d.hotplugLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", d.handleIndex)
 	mux.HandleFunc("/api/state", d.handleState)
 	mux.HandleFunc("/api/config", d.handleConfig)
+	mux.HandleFunc("/api/rescan", d.handleRescan)
 	mux.HandleFunc("/api/paint", d.handlePaint)
 	mux.HandleFunc("/api/game-preset", d.handleGamePreset)
 	mux.HandleFunc("/api/preset", d.handlePreset)
@@ -78,6 +85,145 @@ func (d *StudioDaemon) Run() error {
 	mux.HandleFunc("/api/stream", d.handleStream)
 
 	return http.ListenAndServe(d.listenAddr, mux)
+}
+
+func (d *StudioDaemon) onKeyboardChanged(kb KeyboardInfo) {
+	if kb.Connected {
+		if d.audio != nil {
+			d.audio.SetColumns(kb.Cols)
+		}
+		if d.ambi != nil {
+			d.ambi.SetDimensions(kb.Rows, kb.Cols)
+		}
+	}
+
+	d.mu.Lock()
+	prevName := d.lastKBName
+	if kb.Connected {
+		d.lastKBName = kb.Name
+		// If user switched to a different keyboard model while a game preset is active, remap key labels automatically
+		if prevName != "" && !strings.EqualFold(prevName, kb.Name) && d.cfg.ActiveGamePreset != "" {
+			if strings.HasPrefix(d.cfg.ActiveGamePreset, "tpl:") {
+				d.applyKeyTemplateLocked(strings.TrimPrefix(d.cfg.ActiveGamePreset, "tpl:"), kb)
+			} else {
+				for _, gp := range d.cfg.GamePresets {
+					if gp.ID == d.cfg.ActiveGamePreset && len(gp.KeyLabels) > 0 && len(kb.Cells) > 0 {
+						ck := map[int]string{}
+						for _, cell := range kb.Cells {
+							if col, ok := gp.KeyLabels[cell.Label]; ok {
+								ck[cell.LED] = col
+							}
+						}
+						if len(ck) > 0 {
+							d.cfg.CustomKeys = ck
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	d.kbRev++
+	d.unparkFrames = 20
+	d.mu.Unlock()
+}
+
+// RescanDevices triggers an OpenRGB hardware bus rescan and re-initializes Direct mode on the active keyboard.
+func (d *StudioDaemon) RescanDevices() (KeyboardInfo, error) {
+	d.rescanMu.Lock()
+	defer d.rescanMu.Unlock()
+
+	d.mu.Lock()
+	d.rescanning = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.rescanning = false
+		d.unparkFrames = 20
+		d.mu.Unlock()
+	}()
+
+	rescanErr := d.orgb.RequestRescan(d.orgbAddr)
+	connErr := d.orgb.Connect(d.orgbAddr)
+	if connErr != nil {
+		time.Sleep(400 * time.Millisecond)
+		connErr = d.orgb.Connect(d.orgbAddr)
+	}
+	kb := d.orgb.Info()
+	d.onKeyboardChanged(kb)
+	if connErr != nil {
+		return kb, connErr
+	}
+	return kb, rescanErr
+}
+
+// hotplugLoop monitors OS USB/HID device changes (and stale deleted hidraw handles in OpenRGB)
+// and automatically triggers an OpenRGB rescan once a newly plugged or re-plugged keyboard settles.
+func (d *StudioDaemon) hotplugLoop() {
+	baseFP, baseCount := readHIDFingerprint()
+
+	// Catch keyboards that were already unplugged & replugged before keywave-studio started
+	time.Sleep(900 * time.Millisecond)
+	if openRGBHasStaleHID() {
+		_, _ = d.RescanDevices()
+		baseFP, baseCount = readHIDFingerprint()
+	}
+
+	if baseFP == "" {
+		return
+	}
+
+	ticker := time.NewTicker(450 * time.Millisecond)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		fp, count := readHIDFingerprint()
+		staleHID := openRGBHasStaleHID()
+		if (fp == "" || fp == baseFP) && !staleHID {
+			continue
+		}
+
+		// Debounce multi-interface USB enumeration, KVM hub switching, and udev ACL rule application (~1.2s quiet window)
+		stableFP := fp
+		stableCount := count
+		stableSince := time.Now()
+		maxWait := time.Now().Add(5 * time.Second)
+		for time.Now().Before(maxWait) {
+			time.Sleep(300 * time.Millisecond)
+			curFP, curCount := readHIDFingerprint()
+			if curFP != "" && curFP != stableFP {
+				stableFP = curFP
+				stableCount = curCount
+				stableSince = time.Now()
+				continue
+			}
+			if time.Since(stableSince) >= 1200*time.Millisecond {
+				break
+			}
+		}
+
+		addedOrReplugged := stableCount >= baseCount
+		hadKB := d.orgb.Info().HasKeyboard
+		baseFP = stableFP
+		baseCount = stableCount
+
+		kb, _ := d.RescanDevices()
+
+		// Retry once if a slow-booting keyboard MCU needed an extra ~2s after USB power-on before answering HID probes
+		if (addedOrReplugged || hadKB) && !kb.HasKeyboard {
+			aborted := false
+			for i := 0; i < 5; i++ {
+				time.Sleep(400 * time.Millisecond)
+				if curFP, _ := readHIDFingerprint(); curFP != "" && curFP != baseFP {
+					aborted = true
+					break
+				}
+			}
+			if !aborted && !d.orgb.Info().HasKeyboard {
+				_, _ = d.RescanDevices()
+			}
+		}
+	}
 }
 
 func (d *StudioDaemon) saveLoop() {
@@ -104,23 +250,38 @@ func (d *StudioDaemon) renderLoop() {
 
 	wasParked := false
 	frameIdx := 0
+	var lastConnAttempt time.Time
 
 	for range ticker.C {
-		kb := d.orgb.Info()
-		if !kb.Connected {
-			if err := d.orgb.Connect(d.orgbAddr); err != nil {
-				time.Sleep(1200 * time.Millisecond)
-				continue
-			}
-			kb = d.orgb.Info()
-			d.audio.SetColumns(kb.Cols)
-			d.ambi.SetDimensions(kb.Rows, kb.Cols)
+		d.mu.Lock()
+		rescanning := d.rescanning
+		keepUnparked := d.unparkFrames > 0
+		if keepUnparked {
+			d.unparkFrames--
+		}
+		cfg := d.cfg
+		d.mu.Unlock()
+
+		if keepUnparked {
 			wasParked = false
 		}
 
-		d.mu.Lock()
-		cfg := d.cfg
-		d.mu.Unlock()
+		if !rescanning && d.orgb.ConsumeDeviceListUpdate() {
+			if err := d.orgb.Connect(d.orgbAddr); err == nil {
+				d.onKeyboardChanged(d.orgb.Info())
+				wasParked = false
+			}
+		}
+
+		kb := d.orgb.Info()
+		if !rescanning && !kb.Connected && time.Since(lastConnAttempt) >= 1200*time.Millisecond {
+			lastConnAttempt = time.Now()
+			if err := d.orgb.Connect(d.orgbAddr); err == nil {
+				kb = d.orgb.Info()
+				d.onKeyboardChanged(kb)
+				wasParked = false
+			}
+		}
 
 		audioSnap := d.audio.Snapshot()
 		teleSnap := d.tele.Snapshot()
@@ -130,9 +291,14 @@ func (d *StudioDaemon) renderLoop() {
 		}
 
 		tSec := time.Since(t0).Seconds()
-		leds, syncCol, parked := d.renderer.RenderFrame(cfg, kb, audioSnap, teleSnap, ambiGrid, tSec)
+		var leds []RGB
+		var syncCol RGB
+		parked := false
+		if kb.Connected {
+			leds, syncCol, parked = d.renderer.RenderFrame(cfg, kb, audioSnap, teleSnap, ambiGrid, tSec)
+		}
 
-		if len(leds) > 0 {
+		if !rescanning && kb.Connected && len(leds) > 0 {
 			if !parked || !wasParked {
 				var syncPtr *RGB
 				if cfg.AuraSync {
@@ -155,13 +321,21 @@ func (d *StudioDaemon) renderLoop() {
 		numSubs := len(d.subs)
 		d.subsMu.Unlock()
 		if numSubs > 0 && frameIdx%2 == 0 {
+			d.mu.Lock()
+			kbRev := d.kbRev
+			isRescan := d.rescanning
+			d.mu.Unlock()
+
 			msg, err := json.Marshal(map[string]any{
-				"leds":      leds,
-				"aura":      syncCol,
-				"rms":       audioSnap.RMS,
-				"bass":      audioSnap.BassEnergy,
-				"telemetry": teleSnap,
-				"parked":    parked,
+				"leds":       leds,
+				"aura":       syncCol,
+				"rms":        audioSnap.RMS,
+				"bass":       audioSnap.BassEnergy,
+				"telemetry":  teleSnap,
+				"parked":     parked,
+				"connected":  kb.Connected,
+				"rescanning": isRescan,
+				"kb_rev":     kbRev,
 			})
 			if err == nil {
 				d.broadcast(msg)
@@ -180,15 +354,42 @@ func (d *StudioDaemon) handleState(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	cfg := d.cfg
 	leds := d.lastLEDs
+	kbRev := d.kbRev
+	rescanning := d.rescanning
 	d.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"config":    cfg,
-		"keyboard":  d.orgb.Info(),
-		"palettes":  BuiltinPalettes,
-		"leds":      leds,
-		"telemetry": d.tele.Snapshot(),
+		"config":     cfg,
+		"keyboard":   d.orgb.Info(),
+		"kb_rev":     kbRev,
+		"rescanning": rescanning,
+		"palettes":   BuiltinPalettes,
+		"leds":       leds,
+		"telemetry":  d.tele.Snapshot(),
+	})
+}
+
+func (d *StudioDaemon) handleRescan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	kb, err := d.RescanDevices()
+	d.mu.Lock()
+	kbRev := d.kbRev
+	d.mu.Unlock()
+
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":       kb.Connected,
+		"keyboard": kb,
+		"kb_rev":   kbRev,
+		"error":    errMsg,
 	})
 }
 
@@ -289,11 +490,7 @@ func (d *StudioDaemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if newDev != nil {
 		d.orgb.SetPreferredKeyboard(*newDev)
 		_ = d.orgb.Connect(d.orgbAddr)
-		kb := d.orgb.Info()
-		if kb.Connected {
-			d.audio.SetColumns(kb.Cols)
-			d.ambi.SetDimensions(kb.Rows, kb.Cols)
-		}
+		d.onKeyboardChanged(d.orgb.Info())
 	}
 
 	d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)

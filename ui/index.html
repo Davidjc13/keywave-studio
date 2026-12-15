@@ -132,6 +132,14 @@
     background: var(--emerald);
     box-shadow: 0 0 8px var(--emerald);
   }
+  .dot.scanning {
+    background: var(--amber);
+    box-shadow: 0 0 8px var(--amber);
+  }
+  .dot.offline {
+    background: var(--coral);
+    box-shadow: 0 0 8px var(--coral);
+  }
   .vu-track {
     width: 56px;
     height: 6px;
@@ -656,6 +664,7 @@
         <div class="brand-sub">
           <select class="dev-select" id="kbSelect" onchange="switchDevice(this.value)" style="display:none;"></select>
           <span id="kbName">Detecting OpenRGB keyboard...</span>
+          <button class="tiny-btn" id="btnRescan" onclick="rescanKeyboards()" title="Rescan USB/HID buses for newly connected or replugged keyboards">🔄 Rescan</button>
         </div>
       </div>
     </div>
@@ -884,6 +893,8 @@ let dragErase = false;
 let recordKeys = false;
 let eraseMode = false;
 let slideTimer = null;
+let currentKbRev = -1;
+let refreshingState = false;
 
 window.addEventListener("mouseup", () => { isPainting = false; dragErase = false; });
 
@@ -1016,7 +1027,13 @@ function buildKeyboard(kb) {
   const grid = document.getElementById("kbGrid");
   grid.innerHTML = "";
   keyEls = {};
-  if (!kb || !kb.cells || !kb.cells.length) return;
+  const sel = document.getElementById("kbSelect");
+  if (!kb || !kb.connected || !kb.cells || !kb.cells.length) {
+    sel.style.display = "none";
+    document.getElementById("kbName").textContent = "Waiting for OpenRGB keyboard...";
+    document.getElementById("layoutBadge").textContent = "No Device";
+    return;
+  }
 
   const cols = Math.max(1, kb.cols || 21);
   const rows = Math.max(1, kb.rows || 6);
@@ -1027,7 +1044,6 @@ function buildKeyboard(kb) {
 
   document.getElementById("layoutBadge").textContent = `${kb.layout_tag} • ${kb.num_leds} LED${kb.num_leds === 1 ? "" : "s"}`;
 
-  const sel = document.getElementById("kbSelect");
   const kbs = kb.keyboards || [];
   if (kbs.length > 1) {
     sel.style.display = "inline-block";
@@ -1044,6 +1060,9 @@ function buildKeyboard(kb) {
   if (kb.sync_devices && kb.sync_devices.length) {
     document.getElementById("syncBox").title = "Syncs: " + kb.sync_devices.join(", ");
     document.getElementById("syncLabel").textContent = `Peripheral Sync (${kb.sync_devices.length})`;
+  } else {
+    document.getElementById("syncBox").title = "Sync motherboard, mouse, mousepad & LED strips";
+    document.getElementById("syncLabel").textContent = "Peripheral RGB Sync";
   }
 
   kb.cells.forEach(cell => {
@@ -1186,10 +1205,41 @@ function syncControls(cfg) {
 
 async function switchDevice(name) {
   await patchCfg({ device_name: name });
-  const res = await fetch("/api/state");
-  state = await res.json();
-  buildKeyboard(state.keyboard);
-  syncControls(state.config);
+  await refreshState();
+}
+
+async function refreshState() {
+  if (refreshingState) return;
+  refreshingState = true;
+  try {
+    const res = await fetch("/api/state");
+    if (!res.ok) return;
+    state = await res.json();
+    if (typeof state.kb_rev === "number") {
+      currentKbRev = state.kb_rev;
+    }
+    buildKeyboard(state.keyboard);
+    syncControls(state.config);
+    updateLEDColors(state.leds);
+  } finally {
+    refreshingState = false;
+  }
+}
+
+async function rescanKeyboards() {
+  const btn = document.getElementById("btnRescan");
+  const dot = document.getElementById("connDot");
+  btn.disabled = true;
+  btn.textContent = "⏳ Scanning...";
+  dot.className = "dot scanning";
+  document.getElementById("statusTxt").textContent = "Scanning USB...";
+  try {
+    await fetch("/api/rescan", { method: "POST" });
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 Rescan";
+  }
 }
 
 async function patchCfg(patch) {
@@ -1295,17 +1345,14 @@ async function presetOp(action, name) {
 }
 
 async function boot() {
-  const res = await fetch("/api/state");
-  state = await res.json();
-  if (state.keyboard && state.keyboard.connected) {
-    buildKeyboard(state.keyboard);
-  }
-  syncControls(state.config);
-  updateLEDColors(state.leds);
+  await refreshState();
 
   const es = new EventSource("/api/stream");
   es.onmessage = ev => {
     const d = JSON.parse(ev.data);
+    if (typeof d.kb_rev === "number" && d.kb_rev !== currentKbRev && !refreshingState) {
+      refreshState();
+    }
     updateLEDColors(d.leds);
     const vu = Math.min(100, Math.pow(Math.min(1, (d.rms || 0) * 12), 0.55) * 100);
     document.getElementById("vuBar").style.width = vu.toFixed(1) + "%";
@@ -1315,7 +1362,18 @@ async function boot() {
       document.getElementById("telePill").textContent =
         `CPU ${Math.round(t.cpu_pct)}% • RAM ${Math.round(t.ram_pct)}% • ${lbl} ${Math.round(t.gpu_temp)}°C`;
     }
-    document.getElementById("statusTxt").textContent = d.parked ? "Idle Standby (0 USB/s)" : "30 FPS Live";
+    const dot = document.getElementById("connDot");
+    const txt = document.getElementById("statusTxt");
+    if (d.rescanning) {
+      dot.className = "dot scanning";
+      txt.textContent = "Scanning USB...";
+    } else if (d.connected === false) {
+      dot.className = "dot offline";
+      txt.textContent = "Reconnecting...";
+    } else {
+      dot.className = "dot";
+      txt.textContent = d.parked ? "Idle Standby (0 USB/s)" : "30 FPS Live";
+    }
   };
 }
 

@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 )
 
 func makeTestKeyboard(rows, cols int, labels map[[2]int]string) KeyboardInfo {
@@ -230,5 +234,217 @@ func TestLegacyConfigNormalization(t *testing.T) {
 	normalizeConfig(&cfg)
 	if cfg.WaveStyle != "area" || cfg.WaveColorMode != "palette" || cfg.WaveLineHex != "#38BDF8" || cfg.WaveBgHex != "#000000" || cfg.GamePresets == nil {
 		t.Fatalf("unexpected normalized config: %+v", cfg)
+	}
+}
+
+func appendORGBTestStr(buf []byte, s string) []byte {
+	var hdr [2]byte
+	binary.LittleEndian.PutUint16(hdr[:], uint16(len(s)+1))
+	buf = append(buf, hdr[:]...)
+	buf = append(buf, s...)
+	buf = append(buf, 0)
+	return buf
+}
+
+func encodeMockORGBController(devType int32, name string, ledNames []string) []byte {
+	var b []byte
+	b = append(b, 0, 0, 0, 0) // total size placeholder
+	var u4 [4]byte
+	var u2 [2]byte
+	binary.LittleEndian.PutUint32(u4[:], uint32(devType))
+	b = append(b, u4[:]...)
+	b = appendORGBTestStr(b, name)
+	for i := 0; i < 5; i++ {
+		b = appendORGBTestStr(b, "")
+	}
+
+	// 1 mode: "Direct"
+	binary.LittleEndian.PutUint16(u2[:], 1)
+	b = append(b, u2[:]...)
+	b = append(b, 0, 0, 0, 0) // active mode
+	b = appendORGBTestStr(b, "Direct")
+	b = append(b, make([]byte, 48)...) // mode meta
+	b = append(b, 0, 0)                // 0 mode colors
+
+	// 1 matrix zone (1 x len(ledNames))
+	binary.LittleEndian.PutUint16(u2[:], 1)
+	b = append(b, u2[:]...)
+	b = appendORGBTestStr(b, "Keyboard")
+	b = append(b, make([]byte, 16)...)
+	n := len(ledNames)
+	matLen := 8 + n*4
+	binary.LittleEndian.PutUint16(u2[:], uint16(matLen))
+	b = append(b, u2[:]...)
+	binary.LittleEndian.PutUint32(u4[:], 1)
+	b = append(b, u4[:]...)
+	binary.LittleEndian.PutUint32(u4[:], uint32(n))
+	b = append(b, u4[:]...)
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint32(u4[:], uint32(i))
+		b = append(b, u4[:]...)
+	}
+	b = append(b, 0, 0) // 0 segments (proto v4)
+
+	// LEDs
+	binary.LittleEndian.PutUint16(u2[:], uint16(n))
+	b = append(b, u2[:]...)
+	for _, ln := range ledNames {
+		b = appendORGBTestStr(b, ln)
+		b = append(b, 0, 0, 0, 0)
+	}
+
+	binary.LittleEndian.PutUint32(b[0:4], uint32(len(b)))
+	return b
+}
+
+func TestOpenRGBRescanReplugAndNewKeyboardHotplug(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("loopback listen unavailable in sandbox: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	controllers := [][]byte{
+		encodeMockORGBController(0, "AsusTek AURA Motherboard", []string{"Zone 1"}),
+		encodeMockORGBController(5, "Logitech G512 RGB Keyboard", []string{"Key: ESC", "Key: W", "Key: A", "Key: S", "Key: D"}),
+	}
+	var nextScanControllers [][]byte
+	rescanCount := 0
+	directModesSet := map[uint32]int{}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					devIdx, pktID, payload, rerr := recvPktTimeout(c, 5*time.Second)
+					if rerr != nil {
+						return
+					}
+					switch pktID {
+					case orgbPktSetClientName:
+						// no response
+					case orgbPktRequestProtocolVersion:
+						clientProto := uint32(4)
+						if len(payload) >= 4 {
+							clientProto = binary.LittleEndian.Uint32(payload)
+						}
+						srvProto := min(uint32(5), clientProto)
+						rsp := make([]byte, 4)
+						binary.LittleEndian.PutUint32(rsp, srvProto)
+						_ = sendPkt(c, 0, orgbPktRequestProtocolVersion, rsp)
+					case orgbPktRequestControllerCount:
+						mu.Lock()
+						cnt := uint32(len(controllers))
+						mu.Unlock()
+						rsp := make([]byte, 4)
+						binary.LittleEndian.PutUint32(rsp, cnt)
+						_ = sendPkt(c, 0, orgbPktRequestControllerCount, rsp)
+					case orgbPktRequestControllerData:
+						mu.Lock()
+						var data []byte
+						if int(devIdx) < len(controllers) {
+							data = controllers[devIdx]
+						}
+						mu.Unlock()
+						_ = sendPkt(c, devIdx, orgbPktRequestControllerData, data)
+					case orgbPktSetCustomMode:
+						mu.Lock()
+						directModesSet[devIdx]++
+						mu.Unlock()
+					case orgbPktRequestRescanDevices:
+						mu.Lock()
+						rescanCount++
+						if nextScanControllers != nil {
+							controllers = nextScanControllers
+							nextScanControllers = nil
+						}
+						mu.Unlock()
+						// Simulate OpenRGB clearing and re-populating device list
+						_ = sendPkt(c, 0, orgbPktDeviceListUpdated, nil)
+						time.Sleep(40 * time.Millisecond)
+						_ = sendPkt(c, 0, orgbPktDeviceListUpdated, nil)
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	d := &StudioDaemon{
+		cfg:      DefaultConfig(),
+		orgb:     NewOpenRGBClient(),
+		ambi:     &AmbilightSampler{},
+		renderer: NewEffectRenderer(1, 5),
+		subs:     make(map[chan []byte]struct{}),
+		orgbAddr: ln.Addr().String(),
+	}
+	defer d.orgb.Close()
+
+	// 1. Initial connection picks the keyboard over the motherboard and enables Direct mode
+	if err := d.orgb.Connect(d.orgbAddr); err != nil {
+		t.Fatalf("initial connect failed: %v", err)
+	}
+	kb := d.orgb.Info()
+	d.onKeyboardChanged(kb)
+	if !kb.Connected || !kb.HasKeyboard || kb.Name != "Logitech G512 RGB Keyboard" {
+		t.Fatalf("expected Logitech G512 keyboard selected, got %+v", kb)
+	}
+
+	// Activate FPS WASD template on keyboard 1 (W is LED index 1)
+	d.mu.Lock()
+	d.applyKeyTemplateLocked("fps", kb)
+	d.cfg.ActiveGamePreset = "tpl:fps"
+	d.cfg.Mode = "custom"
+	d.mu.Unlock()
+	if d.cfg.CustomKeys[1] != "#F43F5E" {
+		t.Fatalf("expected W at LED 1 painted on first keyboard, got %v", d.cfg.CustomKeys)
+	}
+
+	// 2. Simulate unplug + replug AND plugging in a brand-new keyboard (where W is now LED index 3!)
+	mu.Lock()
+	nextScanControllers = [][]byte{
+		encodeMockORGBController(0, "AsusTek AURA Motherboard", []string{"Zone 1"}),
+		encodeMockORGBController(5, "Logitech G512 RGB Keyboard", []string{"Key: ESC", "Key: W", "Key: A", "Key: S", "Key: D"}),
+		encodeMockORGBController(5, "Keychron Q1 Pro Keyboard", []string{"Key: ESC", "Key: F1", "Key: TAB", "Key: W", "Key: A", "Key: S", "Key: D"}),
+	}
+	mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/rescan", nil)
+	rec := httptest.NewRecorder()
+	d.handleRescan(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/rescan, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	rc := rescanCount
+	direct2 := directModesSet[2]
+	mu.Unlock()
+	if rc != 1 {
+		t.Fatalf("expected OpenRGB rescan packet (140) to be processed once, got %d", rc)
+	}
+	if direct2 == 0 {
+		t.Fatalf("expected Direct mode (1100) to be enabled on hotplugged keyboard idx=2")
+	}
+
+	kb2 := d.orgb.Info()
+	if kb2.Name != "Keychron Q1 Pro Keyboard" || len(kb2.Keyboards) != 2 {
+		t.Fatalf("expected newly hotplugged Keychron keyboard auto-selected with 2 keyboards listed, got %+v", kb2)
+	}
+	// Verify active FPS template automatically remapped W from LED 1 -> LED 3 on the new keyboard!
+	if d.cfg.CustomKeys[3] != "#F43F5E" {
+		t.Fatalf("expected active FPS template to remap W to LED 3 on new keyboard, got %v", d.cfg.CustomKeys)
+	}
+
+	// 3. Verify readHIDFingerprint determinism on host OS
+	fp1, c1 := readHIDFingerprint()
+	fp2, c2 := readHIDFingerprint()
+	if fp1 != fp2 || c1 != c2 {
+		t.Fatalf("expected deterministic HID fingerprint across consecutive reads, got %d vs %d", c1, c2)
 	}
 }

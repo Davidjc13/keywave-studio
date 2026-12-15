@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +33,7 @@ var (
 	procGetDC                  = modUser32.NewProc("GetDC")
 	procReleaseDC              = modUser32.NewProc("ReleaseDC")
 	procGetSystemMetrics       = modUser32.NewProc("GetSystemMetrics")
+	procGetRawInputDeviceList  = modUser32.NewProc("GetRawInputDeviceList")
 	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC               = modGdi32.NewProc("DeleteDC")
 	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
@@ -471,4 +473,65 @@ func startPlatformServices(exe, orgbAddr, listenAddr string) {
 	cmd := exec.Command(exe, "--daemon", "--openrgb", orgbAddr, "--listen", listenAddr)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Start()
+}
+
+type winRawInputDeviceList struct {
+	Device uintptr
+	Type   uint32
+}
+
+// readHIDFingerprint enumerates active Win32 Raw Input devices (keyboards, mice, and custom HID controllers).
+// Windows assigns a fresh kernel HANDLE whenever a USB keyboard or HID controller is unplugged and re-plugged.
+func readHIDFingerprint() (string, int) {
+	var num uint32
+	cbSize := uintptr(unsafe.Sizeof(winRawInputDeviceList{}))
+	r1, _, _ := procGetRawInputDeviceList.Call(0, uintptr(unsafe.Pointer(&num)), cbSize)
+	if int32(r1) < 0 || num == 0 {
+		return "", 0
+	}
+	list := make([]winRawInputDeviceList, num+8)
+	n := uint32(len(list))
+	r2, _, _ := procGetRawInputDeviceList.Call(
+		uintptr(unsafe.Pointer(&list[0])),
+		uintptr(unsafe.Pointer(&n)),
+		cbSize,
+	)
+	if int32(r2) <= 0 {
+		return "", 0
+	}
+	count := int(r2)
+	if count > len(list) {
+		count = len(list)
+	}
+	list = list[:count]
+	slices.SortFunc(list, func(a, b winRawInputDeviceList) int {
+		if a.Type != b.Type {
+			return int(a.Type) - int(b.Type)
+		}
+		if a.Device < b.Device {
+			return -1
+		}
+		if a.Device > b.Device {
+			return 1
+		}
+		return 0
+	})
+
+	var b strings.Builder
+	for _, item := range list {
+		b.WriteString("R:")
+		b.WriteString(strconv.FormatUint(uint64(item.Type), 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatUint(uint64(item.Device), 16))
+		b.WriteByte('\n')
+	}
+	return b.String(), count
+}
+
+func rescanPlatformOpenRGB() bool {
+	return false
+}
+
+func openRGBHasStaleHID() bool {
+	return false
 }

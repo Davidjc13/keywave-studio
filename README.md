@@ -13,7 +13,7 @@ It compiles into a **single ~7 MB self-contained binary** (`keywave-studio`) tha
 - **1,000+ OpenRGB Keyboards Supported Automatically:**
   - **Per-Key 2D Matrix Boards:** Auto-detects **40%**, **60%**, **65%**, **75%**, **TKL**, **1800 / 96%**, and **Full-Size (ISO & ANSI)** keyboards from Logitech, Razer, Corsair, Keychron, Wooting, SteelSeries, ASUS ROG, HyperX, Ducky, Glorious, QMK/VIA, and more — automatically computing physical multi-unit keycap spans (`Space`, `Shift`, `ISO/ANSI Enter`, `Backspace`, `Numpad + / Enter / 0`) from OpenRGB's matrix map.
   - **Multi-Zone & Single-Zone Fallbacks:** Synthesizes virtual grids for 4/5-zone keyboards and falls back to hardware `Static` mode updates for budget single-zone keyboards without `Direct` mode.
-  - **Multi-Keyboard & Peripheral Sync:** Live device selector when multiple keyboards are plugged in, plus 1-click **Peripheral RGB Sync** to synchronize motherboards (ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion), mice, mousepads, and ARGB LED strips to the live music beat or active palette.
+  - **Multi-Keyboard & Peripheral Sync:** Live device selector when multiple keyboards are plugged in, automatic **USB/HID hotplug & replug detection** (triggers an OpenRGB SDK v5 hardware rescan, re-enables `Direct` mode, and live-updates the UI matrix & game presets when unplugging/replugging or connecting a new keyboard), plus 1-click **Peripheral RGB Sync** to synchronize motherboards (ASUS Aura, MSI Mystic Light, Gigabyte RGB Fusion), mice, mousepads, and ARGB LED strips to the live music beat or active palette.
 - **Multi-Vendor GPU & Thermal Telemetry:** Supports **NVIDIA** (`nvidia-smi`), **AMD Radeon** (`amdgpu` sysfs), **Intel Arc/iGPU** (`i915`/`xe` sysfs), and laptop CPU thermal zones.
 - **Audio & Display Servers (Linux & Windows):**
   - **Linux:** **PipeWire** & **PulseAudio** (`parecord`), plus **Wayland** (`grim`) & **X11** (`ffmpeg x11grab`) for live Screen Ambilight.
@@ -79,6 +79,9 @@ keywave-studio
 
 # Cycle through lighting modes (ideal for a WM hotkey like Super+Alt+K)
 keywave-studio --cycle
+
+# Force a manual USB/HID keyboard rescan (also happens automatically on plug/unplug)
+keywave-studio --rescan
 
 # Script modes, wave styles, custom game presets, palettes, target device, or brightness
 keywave-studio --mode music --wave-style line --brightness 85

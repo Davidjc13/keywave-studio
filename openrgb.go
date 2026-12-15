@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,18 @@ type modeMeta struct {
 	NumColors  int
 }
 
+const (
+	orgbPktRequestControllerCount = 0
+	orgbPktRequestControllerData  = 1
+	orgbPktRequestProtocolVersion = 40
+	orgbPktSetClientName          = 50
+	orgbPktDeviceListUpdated      = 100
+	orgbPktRequestRescanDevices   = 140
+	orgbPktUpdateLEDs             = 1050
+	orgbPktSetCustomMode          = 1100
+	orgbPktUpdateMode             = 1101
+)
+
 type KeyboardInfo struct {
 	DevIdx      int             `json:"dev_idx"`
 	Name        string          `json:"name"`
@@ -72,6 +85,7 @@ type KeyboardInfo struct {
 	Cols        int             `json:"cols"`
 	LayoutTag   string          `json:"layout_tag"`
 	HasDirect   bool            `json:"has_direct"`
+	HasKeyboard bool            `json:"has_keyboard"`
 	StaticMode  *modeMeta       `json:"-"`
 	Grid        []int           `json:"grid"`
 	LEDNames    []string        `json:"led_names"`
@@ -82,16 +96,20 @@ type KeyboardInfo struct {
 }
 
 type OpenRGBClient struct {
-	mu          sync.Mutex
-	conn        net.Conn
-	info        KeyboardInfo
-	syncTargets []SyncTarget
-	preferredKB string
+	mu            sync.Mutex
+	conn          net.Conn
+	info          KeyboardInfo
+	syncTargets   []SyncTarget
+	preferredKB   string
+	knownKBs      map[string]bool
+	hasSeenScan   bool
+	listUpdatedAt time.Time
 }
 
 func NewOpenRGBClient() *OpenRGBClient {
 	return &OpenRGBClient{
-		info: KeyboardInfo{DevIdx: -1},
+		info:     KeyboardInfo{DevIdx: -1},
+		knownKBs: make(map[string]bool),
 	}
 }
 
@@ -121,6 +139,78 @@ func (c *OpenRGBClient) Close() {
 		c.conn = nil
 	}
 	c.info.Connected = false
+	c.listUpdatedAt = time.Time{}
+}
+
+// ConsumeDeviceListUpdate returns true once OpenRGB's asynchronous NET_PACKET_ID_DEVICE_LIST_UPDATED
+// notifications have settled for at least 450ms (e.g. after an external rescan in the OpenRGB GUI).
+func (c *OpenRGBClient) ConsumeDeviceListUpdate() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.listUpdatedAt.IsZero() || time.Since(c.listUpdatedAt) < 450*time.Millisecond {
+		return false
+	}
+	c.listUpdatedAt = time.Time{}
+	return true
+}
+
+func (c *OpenRGBClient) watchConn(conn net.Conn) {
+	hdr := make([]byte, 16)
+	for {
+		_ = conn.SetReadDeadline(time.Time{})
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			c.mu.Lock()
+			if c.conn == conn {
+				_ = conn.Close()
+				c.conn = nil
+				c.info.Connected = false
+			}
+			c.mu.Unlock()
+			return
+		}
+		if string(hdr[0:4]) != "ORGB" {
+			c.mu.Lock()
+			if c.conn == conn {
+				_ = conn.Close()
+				c.conn = nil
+				c.info.Connected = false
+			}
+			c.mu.Unlock()
+			return
+		}
+		pktID := binary.LittleEndian.Uint32(hdr[8:12])
+		dlen := binary.LittleEndian.Uint32(hdr[12:16])
+		if dlen > 16*1024*1024 {
+			c.mu.Lock()
+			if c.conn == conn {
+				_ = conn.Close()
+				c.conn = nil
+				c.info.Connected = false
+			}
+			c.mu.Unlock()
+			return
+		}
+		if dlen > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.CopyN(io.Discard, conn, int64(dlen)); err != nil {
+				c.mu.Lock()
+				if c.conn == conn {
+					_ = conn.Close()
+					c.conn = nil
+					c.info.Connected = false
+				}
+				c.mu.Unlock()
+				return
+			}
+		}
+		if pktID == orgbPktDeviceListUpdated {
+			c.mu.Lock()
+			if c.conn == conn {
+				c.listUpdatedAt = time.Now()
+			}
+			c.mu.Unlock()
+		}
+	}
 }
 
 func sendPkt(conn net.Conn, devIdx uint32, pktID uint32, payload []byte) error {
@@ -135,9 +225,9 @@ func sendPkt(conn net.Conn, devIdx uint32, pktID uint32, payload []byte) error {
 	return err
 }
 
-func recvPkt(conn net.Conn) (uint32, uint32, []byte, error) {
+func recvPktTimeout(conn net.Conn, timeout time.Duration) (uint32, uint32, []byte, error) {
 	hdr := make([]byte, 16)
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	if _, err := io.ReadFull(conn, hdr); err != nil {
 		return 0, 0, nil, err
 	}
@@ -157,6 +247,168 @@ func recvPkt(conn net.Conn) (uint32, uint32, []byte, error) {
 		}
 	}
 	return devIdx, pktID, data, nil
+}
+
+func recvExpectedPkt(conn net.Conn, expectedID uint32, timeout time.Duration) (uint32, []byte, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		devIdx, pktID, data, err := recvPktTimeout(conn, rem)
+		if err != nil {
+			return 0, nil, err
+		}
+		if pktID == orgbPktDeviceListUpdated && expectedID != orgbPktDeviceListUpdated {
+			continue
+		}
+		return devIdx, data, nil
+	}
+}
+
+func waitForOpenRGBReady(addr string, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	var conn net.Conn
+	var err error
+	for time.Now().Before(deadline) {
+		conn, err = net.DialTimeout("tcp", addr, 1*time.Second)
+		if err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if conn == nil {
+		if err != nil {
+			return err
+		}
+		return errors.New("timeout waiting for OpenRGB server")
+	}
+	defer conn.Close()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio-Wait"), 0)); err != nil {
+		return err
+	}
+	vbuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(vbuf, 4)
+	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
+		return err
+	}
+	if _, _, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second); err != nil {
+		return err
+	}
+
+	for time.Now().Before(deadline) {
+		if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
+			return nil
+		}
+		_, crsp, cerr := recvExpectedPkt(conn, orgbPktRequestControllerCount, 1200*time.Millisecond)
+		if cerr != nil || len(crsp) < 4 {
+			return nil
+		}
+		count := binary.LittleEndian.Uint32(crsp)
+
+		wait := 750 * time.Millisecond
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
+		_, pktID, _, rerr := recvPktTimeout(conn, wait)
+		if rerr == nil && pktID == orgbPktDeviceListUpdated {
+			continue
+		}
+		if count > 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// RequestRescan refreshes OpenRGB's hardware device list (restarting openrgb.service cleanly on Linux systemd
+// to drop stale deleted hidraw handles immediately without leaking I2C FDs, or sending SDK v5 packet 140
+// NET_PACKET_ID_REQUEST_RESCAN_DEVICES) and waits for controller registration to finish.
+func (c *OpenRGBClient) RequestRescan(addr string) error {
+	c.Close()
+
+	if addr == DefaultORGBAddr && rescanPlatformOpenRGB() {
+		return waitForOpenRGBReady(addr, 10*time.Second)
+	}
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio-Rescan"), 0)); err != nil {
+		return err
+	}
+	vbuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(vbuf, 5)
+	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
+		return err
+	}
+	_, vrsp, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second)
+	if err != nil || len(vrsp) < 4 {
+		return fmt.Errorf("rescan handshake failed: %w", err)
+	}
+	serverProto := binary.LittleEndian.Uint32(vrsp)
+	if serverProto < 5 {
+		return errors.New("OpenRGB server protocol < 5 does not support SDK rescan")
+	}
+
+	if err := sendPkt(conn, 0, orgbPktRequestRescanDevices, nil); err != nil {
+		return err
+	}
+
+	start := time.Now()
+	maxDeadline := start.Add(14 * time.Second)
+	sawUpdate := false
+
+	for time.Now().Before(maxDeadline) {
+		wait := 750 * time.Millisecond
+		if !sawUpdate {
+			// Tearing down an unplugged HID++ controller inside OpenRGB can take ~7s before scan starts
+			wait = 9 * time.Second
+		}
+		if rem := time.Until(maxDeadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
+
+		_, pktID, _, rerr := recvPktTimeout(conn, wait)
+		if rerr == nil {
+			if pktID == orgbPktDeviceListUpdated {
+				sawUpdate = true
+			}
+			continue
+		}
+
+		// Quiet window reached: verify OpenRGB isn't still mid-scan with 0 controllers
+		if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
+			break
+		}
+		_, crsp, cerr := recvExpectedPkt(conn, orgbPktRequestControllerCount, 1200*time.Millisecond)
+		if cerr != nil || len(crsp) < 4 {
+			break
+		}
+		count := binary.LittleEndian.Uint32(crsp)
+		if count > 0 || !sawUpdate || time.Since(start) >= 11*time.Second {
+			break
+		}
+	}
+
+	return nil
 }
 
 func readORGBStr(buf []byte, off int) (string, int, error) {
@@ -410,17 +662,17 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		_ = tc.SetNoDelay(true)
 	}
 
-	if err := sendPkt(conn, 0, 50, append([]byte("KeyWave-Studio"), 0)); err != nil {
+	if err := sendPkt(conn, 0, orgbPktSetClientName, append([]byte("KeyWave-Studio"), 0)); err != nil {
 		_ = conn.Close()
 		return err
 	}
 	vbuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(vbuf, 4)
-	if err := sendPkt(conn, 0, 40, vbuf); err != nil {
+	if err := sendPkt(conn, 0, orgbPktRequestProtocolVersion, vbuf); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	_, _, vrsp, err := recvPkt(conn)
+	_, vrsp, err := recvExpectedPkt(conn, orgbPktRequestProtocolVersion, 3*time.Second)
 	if err != nil || len(vrsp) < 4 {
 		_ = conn.Close()
 		return fmt.Errorf("protocol handshake failed: %w", err)
@@ -430,11 +682,11 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		proto = 4
 	}
 
-	if err := sendPkt(conn, 0, 0, nil); err != nil {
+	if err := sendPkt(conn, 0, orgbPktRequestControllerCount, nil); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	_, _, crsp, err := recvPkt(conn)
+	_, crsp, err := recvExpectedPkt(conn, orgbPktRequestControllerCount, 3*time.Second)
 	if err != nil || len(crsp) < 4 {
 		_ = conn.Close()
 		return fmt.Errorf("controller count failed: %w", err)
@@ -445,11 +697,11 @@ func (c *OpenRGBClient) Connect(addr string) error {
 	for idx := 0; idx < count; idx++ {
 		pbuf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(pbuf, proto)
-		if err := sendPkt(conn, uint32(idx), 1, pbuf); err != nil {
+		if err := sendPkt(conn, uint32(idx), orgbPktRequestControllerData, pbuf); err != nil {
 			_ = conn.Close()
 			return err
 		}
-		_, _, buf, err := recvPkt(conn)
+		_, buf, err := recvExpectedPkt(conn, orgbPktRequestControllerData, 3*time.Second)
 		if err != nil || len(buf) < 16 {
 			continue
 		}
@@ -460,10 +712,21 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		if err != nil {
 			continue
 		}
+		var location string
 		for skip := 0; skip < 5; skip++ {
-			_, off, err = readORGBStr(buf, off)
+			var s string
+			s, off, err = readORGBStr(buf, off)
 			if err != nil {
 				break
+			}
+			if skip == 4 {
+				location = s
+			}
+		}
+		if strings.HasPrefix(location, "HID: /dev/hidraw") {
+			hidPath := strings.TrimSpace(strings.TrimPrefix(location, "HID:"))
+			if _, statErr := os.Stat(hidPath); errors.Is(statErr, os.ErrNotExist) {
+				continue
 			}
 		}
 		if off+6 > len(buf) {
@@ -586,11 +849,35 @@ func (c *OpenRGBClient) Connect(addr string) error {
 
 	var kbList []DeviceSummary
 	var chosen *parsedDevice
+	var hotplugNewKB *parsedDevice
+	chosenIsHardwareKB := false
+	currentKBs := make(map[string]bool)
+	if c.knownKBs == nil {
+		c.knownKBs = make(map[string]bool)
+	}
+
+	hasAnyKB := false
+	for i := range devices {
+		d := &devices[i]
+		if d.devType == 5 || strings.Contains(strings.ToLower(d.name), "keyboard") {
+			hasAnyKB = true
+			break
+		}
+	}
 
 	for i := range devices {
 		d := &devices[i]
 		isKB := d.devType == 5 || strings.Contains(strings.ToLower(d.name), "keyboard")
-		if isKB || (chosen == nil && d.hasMatrix) {
+		if isKB {
+			key := strings.ToLower(d.name)
+			currentKBs[key] = true
+			if c.hasSeenScan && !c.knownKBs[key] {
+				if hotplugNewKB == nil || (!hotplugNewKB.hasDirect && d.hasDirect) {
+					hotplugNewKB = d
+				}
+			}
+		}
+		if isKB || (!hasAnyKB && d.hasMatrix) {
 			rows, cols, _, _ := buildUniversalCells(d.matH, d.matW, d.numLEDs, d.grid, d.ledNames)
 			tag := classifyLayout(rows, cols, d.numLEDs, d.hasMatrix, d.hasDirect)
 			kbList = append(kbList, DeviceSummary{
@@ -605,17 +892,28 @@ func (c *OpenRGBClient) Connect(addr string) error {
 			})
 			if c.preferredKB != "" && strings.EqualFold(d.name, c.preferredKB) {
 				chosen = d
-			} else if chosen == nil || (!chosen.hasDirect && d.hasDirect) {
+				chosenIsHardwareKB = isKB
+			} else if chosen == nil || (!chosenIsHardwareKB && isKB) || (!chosen.hasDirect && d.hasDirect && (isKB || !chosenIsHardwareKB)) {
 				if c.preferredKB == "" || !strings.EqualFold(chosen.name, c.preferredKB) {
 					chosen = d
+					chosenIsHardwareKB = isKB
 				}
 			}
 		}
 	}
 
+	// If no preferred keyboard is pinned and a brand-new keyboard was just hotplugged, auto-focus it
+	if c.preferredKB == "" && hotplugNewKB != nil && (hotplugNewKB.hasDirect || chosen == nil || !chosen.hasDirect) {
+		chosen = hotplugNewKB
+		chosenIsHardwareKB = true
+	}
+	c.knownKBs = currentKBs
+	c.hasSeenScan = true
+
 	// Fallback if user has no keyboard controller at all (e.g., LED strip or mousepad only)
 	if chosen == nil && len(devices) > 0 {
 		chosen = &devices[0]
+		chosenIsHardwareKB = false
 		rows, cols, _, _ := buildUniversalCells(chosen.matH, chosen.matW, chosen.numLEDs, chosen.grid, chosen.ledNames)
 		kbList = append(kbList, DeviceSummary{
 			DevIdx:    chosen.idx,
@@ -631,6 +929,8 @@ func (c *OpenRGBClient) Connect(addr string) error {
 
 	if chosen == nil {
 		_ = conn.Close()
+		c.info.Connected = false
+		c.info.HasKeyboard = false
 		return errors.New("no RGB controllers detected on OpenRGB server")
 	}
 
@@ -654,16 +954,18 @@ func (c *OpenRGBClient) Connect(addr string) error {
 			})
 			syncNames = append(syncNames, d.name)
 			if d.hasDirect {
-				_ = sendPkt(conn, uint32(d.idx), 1100, nil)
+				_ = sendPkt(conn, uint32(d.idx), orgbPktSetCustomMode, nil)
 			}
 		}
 	}
 
 	if chosen.hasDirect {
-		if err := sendPkt(conn, uint32(chosen.idx), 1100, nil); err != nil {
+		if err := sendPkt(conn, uint32(chosen.idx), orgbPktSetCustomMode, nil); err != nil {
 			_ = conn.Close()
 			return err
 		}
+		// Give OpenRGB's asynchronous DeviceCallThread time to finish switching HID++ / USB firmware into Direct mode
+		time.Sleep(45 * time.Millisecond)
 	}
 
 	c.syncTargets = syncTargets
@@ -675,6 +977,7 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		Cols:        cols,
 		LayoutTag:   tag,
 		HasDirect:   chosen.hasDirect,
+		HasKeyboard: chosenIsHardwareKB,
 		StaticMode:  chosen.staticMode,
 		Grid:        grid,
 		LEDNames:    chosen.ledNames,
@@ -683,7 +986,9 @@ func (c *OpenRGBClient) Connect(addr string) error {
 		SyncDevices: syncNames,
 		Connected:   true,
 	}
+	c.listUpdatedAt = time.Time{}
 	c.conn = conn
+	go c.watchConn(conn)
 	return nil
 }
 

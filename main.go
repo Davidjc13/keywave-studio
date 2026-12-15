@@ -40,8 +40,12 @@ func ensureDaemonRunning(baseURL, orgbAddr, listenAddr string) {
 }
 
 func postJSON(baseURL, path string, payload any) error {
+	return postJSONTimeout(baseURL, path, payload, 2*time.Second)
+}
+
+func postJSONTimeout(baseURL, path string, payload any, timeout time.Duration) error {
 	body, _ := json.Marshal(payload)
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Post(baseURL+path, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -53,6 +57,7 @@ func postJSON(baseURL, path string, payload any) error {
 func main() {
 	daemonFlag := flag.Bool("daemon", false, "Run headless RGB DSP & HTTP engine")
 	stopFlag := flag.Bool("stop", false, "Stop the running background daemon")
+	rescanFlag := flag.Bool("rescan", false, "Rescan USB/HID buses for newly connected keyboards")
 	cycleFlag := flag.Bool("cycle", false, "Cycle to the next lighting mode")
 	deviceFlag := flag.String("device", "", "Select target OpenRGB keyboard name")
 	modeFlag := flag.String("mode", "", "Set lighting mode (music, ambilight, aurora, matrix, ember, telemetry, gradient, custom, static)")
@@ -82,6 +87,14 @@ func main() {
 	}
 
 	ensureDaemonRunning(baseURL, *orgbAddr, *listenAddr)
+
+	if *rescanFlag {
+		if err := postJSONTimeout(baseURL, "/api/rescan", map[string]any{}, 20*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "rescan failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *cycleFlag {
 		if err := postJSON(baseURL, "/api/cycle", map[string]any{}); err != nil {

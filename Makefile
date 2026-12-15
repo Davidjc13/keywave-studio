@@ -31,6 +31,7 @@ install: build-linux
 	fi
 	systemctl --user daemon-reload || true
 	systemctl --user enable --now openrgb.service keywave-studio.service || true
+	systemctl --user restart keywave-studio.service || true
 
 uninstall:
 	systemctl --user disable --now keywave-studio.service || true
