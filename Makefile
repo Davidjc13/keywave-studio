@@ -8,7 +8,7 @@ DIST_DIR    := dist
 BINARY      := keywave-studio
 CMD_PKG     := ./cmd/keywave-studio
 
-.PHONY: all build build-linux build-windows build-all test install uninstall clean
+.PHONY: all build build-linux build-windows build-windows-installer build-all test install uninstall clean
 
 all: build
 
@@ -16,18 +16,24 @@ build: build-linux
 
 build-linux:
 	mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY) $(CMD_PKG)
+	CGO_ENABLED=1 GOOS=linux go build -tags novulkan -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY) $(CMD_PKG)
 
 build-windows:
 	mkdir -p $(DIST_DIR)
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST_DIR)/keywave-studio-windows-amd64.exe $(CMD_PKG)
 
-build-all: build-linux build-windows
+build-windows-installer: build-windows
+	mkdir -p cmd/keywave-installer/payload
+	cp -f $(DIST_DIR)/keywave-studio-windows-amd64.exe cmd/keywave-installer/payload/keywave-studio.exe
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags installer -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST_DIR)/KeyWave-Studio-Setup-amd64.exe ./cmd/keywave-installer
+	rm -rf cmd/keywave-installer/payload
+
+build-all: build-linux build-windows-installer
 	mkdir -p $(DIST_DIR)
 	cp -f $(BUILD_DIR)/$(BINARY) $(DIST_DIR)/keywave-studio-linux-amd64
 
 test:
-	go test ./...
+	go test -tags novulkan ./...
 
 install: build-linux
 	install -Dm755 $(BUILD_DIR)/$(BINARY) "$(BINDIR)/$(BINARY)"

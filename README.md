@@ -1,10 +1,10 @@
 # KeyWave Studio 🎹✨
 
-**KeyWave Studio** is a lightweight, zero-dependency **Go** RGB lighting engine and native **Linux & Windows 10/11** desktop studio built on top of the [OpenRGB](https://openrgb.org/) SDK protocol.
+**KeyWave Studio** is a lightweight, pure **Go** RGB lighting engine and GPU-accelerated native **Linux & Windows 10/11** desktop studio built on top of the [OpenRGB](https://openrgb.org/) SDK protocol and [Gio](https://gioui.org/).
 
-It compiles into a **single ~7 MB self-contained binary** (`keywave-studio`) that acts as both:
+It compiles into a **single self-contained binary** (`keywave-studio`) with **no HTML, CSS, JavaScript, or WebView** that acts as both:
 1. A **30 FPS headless audio/lighting daemon** (`keywave-studio --daemon`) with an in-place Cooley-Tukey Radix-2 FFT audio analyzer, live screen Ambilight sampler, and multi-GPU hardware telemetry monitor (~0.05% CPU, zero USB traffic when idle).
-2. A **native dark desktop GUI window** (`WebKit2GTK-4.1` on Linux, chromeless Edge WebView2 `--app` on Windows 10/11 — 0 MB GUI overhead when closed) featuring a real-time interactive mirror of your keyboard's physical layout and per-key brush painter.
+2. A **pure-Go GPU-accelerated Pro Hardware Studio GUI** (`gioui.org` — native Wayland/X11 on Linux, pure-Go Win32/D3D11/OpenGL on Windows 10/11, 0 MB GUI overhead when closed) featuring a real-time interactive 2D keyboard matrix mirror, 8-zone vector mouse preview, pure-Go HSV color picker, and per-key brush painter.
 
 ---
 
@@ -57,9 +57,8 @@ keywave-studio/
 │   ├── effects/                 # 10 keyboard lighting modes & 4 mouse wave gradient renderers
 │   ├── platform/                # OS service management, notifications & USB/HID hotplug detection
 │   ├── server/                  # Headless 30 FPS render daemon & HTTP/SSE REST API
-│   ├── telemetry/               # Cross-platform CPU, RAM & multi-vendor GPU thermal monitor
-│   └── webview/                 # Native desktop window wrapper (WebKit2GTK & Edge WebView)
-├── ui/                          # Embedded Studio frontend (index.html, styles.css, app.js)
+│   ├── studio/                  # Pure-Go GPU-accelerated Pro Hardware Studio GUI (Gio)
+│   └── telemetry/               # Cross-platform CPU, RAM & multi-vendor GPU thermal monitor
 ├── scripts/                     # Cross-distro Linux & Windows PowerShell installers
 ├── packaging/
 │   └── linux/                   # Desktop launcher, systemd user units & udev HID rules
@@ -79,8 +78,8 @@ cd keywave-studio
 ```
 
 ### Windows 10 / 11 Install
-1. Install [OpenRGB for Windows](https://openrgb.org/) (KeyWave Studio automatically launches `OpenRGB.exe --server --startminimized` in the background if installed in `C:\Program Files\OpenRGB`).
-2. Run the PowerShell installer (builds from source if Go is installed, or installs a prebuilt `dist\keywave-studio-windows-amd64.exe` and creates Start Menu + Windows Startup shortcuts):
+- **One-Click GUI Installer (Recommended):** Download and run `KeyWave-Studio-Setup-amd64.exe` from GitHub Releases (or build it via `make build-windows-installer`). It automatically installs **KeyWave Studio**, installs **OpenRGB SDK Server** if missing (via `winget` or the official OpenRGB 64-bit ZIP), configures Start Menu & Windows Login Autostart, registers a Windows Apps & Features uninstaller, and launches both services.
+- **PowerShell Installer:** Alternatively, run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 ```

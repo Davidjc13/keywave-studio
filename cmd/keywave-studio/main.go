@@ -13,7 +13,7 @@ import (
 	"github.com/Davidjc13/keywave-studio/internal/config"
 	"github.com/Davidjc13/keywave-studio/internal/platform"
 	"github.com/Davidjc13/keywave-studio/internal/server"
-	"github.com/Davidjc13/keywave-studio/internal/webview"
+	"github.com/Davidjc13/keywave-studio/internal/studio"
 )
 
 func daemonAlive(baseURL string) bool {
@@ -184,5 +184,5 @@ func main() {
 		return
 	}
 
-	webview.OpenNativeWindow(baseURL + "/")
+	studio.OpenNativeWindow(baseURL)
 }

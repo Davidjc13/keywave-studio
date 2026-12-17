@@ -16,7 +16,6 @@ import (
 	"github.com/Davidjc13/keywave-studio/internal/effects"
 	"github.com/Davidjc13/keywave-studio/internal/platform"
 	"github.com/Davidjc13/keywave-studio/internal/telemetry"
-	"github.com/Davidjc13/keywave-studio/ui"
 )
 
 type Daemon struct {
@@ -93,10 +92,13 @@ func (d *Daemon) broadcast(payload []byte) {
 
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
-	uiServer := http.FileServerFS(ui.Assets)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		uiServer.ServeHTTP(w, r)
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"keywave-studio","ui":"pure-go-gio","api":"/api/state"}`))
 	})
 	mux.HandleFunc("/api/state", d.handleState)
 	mux.HandleFunc("/api/config", d.handleConfig)

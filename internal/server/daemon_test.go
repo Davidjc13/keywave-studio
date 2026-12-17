@@ -51,7 +51,7 @@ func makeTestKeyboard(rows, cols int, labels map[[2]int]string) openrgb.Keyboard
 	}
 }
 
-func TestEmbeddedUIAssetsServed(t *testing.T) {
+func TestDaemonHealthAndStateAPI(t *testing.T) {
 	d := &Daemon{
 		cfg:  config.Default(),
 		orgb: openrgb.NewClient(),
@@ -63,9 +63,8 @@ func TestEmbeddedUIAssetsServed(t *testing.T) {
 		path string
 		want string
 	}{
-		{"/", "<title>KeyWave Studio</title>"},
-		{"/styles.css", "--bg-deep"},
-		{"/app.js", "EventSource(\"/api/stream\")"},
+		{"/", `"ui":"pure-go-gio"`},
+		{"/api/state", `"palettes"`},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		rec := httptest.NewRecorder()

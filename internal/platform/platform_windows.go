@@ -28,10 +28,13 @@ func findWindowsOpenRGB() string {
 	if p, err := exec.LookPath("OpenRGB.exe"); err == nil {
 		return p
 	}
+	localProgs := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs")
 	candidates := []string{
+		filepath.Join(localProgs, "OpenRGB", "OpenRGB.exe"),
+		filepath.Join(localProgs, "OpenRGB", "OpenRGB Windows 64-bit", "OpenRGB.exe"),
+		filepath.Join(localProgs, "KeyWaveStudio", "OpenRGB", "OpenRGB.exe"),
 		filepath.Join(os.Getenv("ProgramFiles"), "OpenRGB", "OpenRGB.exe"),
 		filepath.Join(os.Getenv("ProgramFiles(x86)"), "OpenRGB", "OpenRGB.exe"),
-		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OpenRGB", "OpenRGB.exe"),
 		`C:\OpenRGB\OpenRGB.exe`,
 	}
 	for _, c := range candidates {

@@ -22,16 +22,16 @@ ok()  { printf '\033[1;32m  [ok]\033[0m %s\n' "$*"; }
 if [[ "$SKIP_DEPS" == false ]]; then
     if command -v pacman >/dev/null 2>&1; then
         log "Installing dependencies via pacman (Arch / CachyOS)..."
-        sudo pacman -S --needed go gcc pkgconf openrgb webkit2gtk-4.1 gtk3 libpulse grim
+        sudo pacman -S --needed go gcc pkgconf openrgb wayland libx11 libxkbcommon libxkbcommon-x11 libxcursor libxfixes mesa vulkan-headers libpulse grim
     elif command -v apt-get >/dev/null 2>&1; then
         log "Installing dependencies via apt (Ubuntu / Debian)..."
         sudo apt-get update
-        sudo apt-get install -y golang-go build-essential pkg-config openrgb libwebkit2gtk-4.1-dev libgtk-3-dev pulseaudio-utils grim
+        sudo apt-get install -y golang-go build-essential pkg-config openrgb libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libxcursor-dev libxfixes-dev libegl1-mesa-dev libgles2-mesa-dev libvulkan-dev pulseaudio-utils grim
     elif command -v dnf >/dev/null 2>&1; then
         log "Installing dependencies via dnf (Fedora)..."
-        sudo dnf install -y golang gcc pkgconf-pkg-config openrgb webkit2gtk4.1-devel gtk3-devel pulseaudio-utils grim
+        sudo dnf install -y golang gcc pkgconf-pkg-config openrgb wayland-devel libX11-devel libxkbcommon-devel libxkbcommon-x11-devel libXcursor-devel libXfixes-devel mesa-libEGL-devel mesa-libGLES-devel vulkan-headers pulseaudio-utils grim
     else
-        log "Unknown package manager — ensure Go, OpenRGB, GTK3, WebKit2GTK-4.1, and parecord are installed."
+        log "Unknown package manager — ensure Go, OpenRGB, Wayland/X11/EGL/xkbcommon headers, and parecord are installed."
     fi
 
     sudo udevadm control --reload-rules || true
