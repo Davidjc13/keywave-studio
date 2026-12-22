@@ -74,7 +74,7 @@ func (kc *KeyboardCanvas) Layout(
 			Source: gtx.Source,
 			Now: gtx.Now,
 		}, func(gtx layout.Context) layout.Dimensions {
-			return t.label(gtx, "Waiting for OpenRGB keyboard connection...", 13, font.Medium, t.Pal.TextMuted)
+			return t.label(gtx, "Waiting for keyboard connection...", 13, font.Medium, t.Pal.TextMuted)
 		})
 	}
 

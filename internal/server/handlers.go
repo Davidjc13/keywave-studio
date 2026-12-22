@@ -34,10 +34,11 @@ func (d *Daemon) handleState(w http.ResponseWriter, r *http.Request) {
 		audioStatus = d.audio.Status()
 	}
 
+	kb, _ := d.activeKeyboardInfo()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"config":     cfg,
-		"keyboard":   d.orgb.Info(),
+		"keyboard":   kb,
 		"mouse":      d.activeMouseInfo(),
 		"audio":      audioStatus,
 		"kb_rev":     kbRev,
@@ -256,14 +257,20 @@ func (d *Daemon) handleConfig(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 
 	if newDev != nil {
-		d.orgb.SetPreferredKeyboard(*newDev)
-		_ = d.orgb.Connect(d.orgbAddr)
-		d.onKeyboardChanged(d.orgb.Info())
+		if d.w669KB != nil && strings.EqualFold(*newDev, d.w669KB.Info().Name) {
+			d.w669KB.ForceRefresh()
+		} else {
+			d.orgb.SetPreferredKeyboard(*newDev)
+			_ = d.orgb.Connect(d.orgbAddr)
+		}
+		kb, _ := d.activeKeyboardInfo()
+		d.onKeyboardChanged(kb)
 	}
 	if newMouseDev != nil {
 		d.orgb.SetPreferredMouse(*newMouseDev)
 		_ = d.orgb.Connect(d.orgbAddr)
-		d.onKeyboardChanged(d.orgb.Info())
+		kb, _ := d.activeKeyboardInfo()
+		d.onKeyboardChanged(kb)
 	}
 
 	if d.audio != nil {
@@ -296,7 +303,7 @@ func (d *Daemon) handlePaint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	kb := d.orgb.Info()
+	kb, _ := d.activeKeyboardInfo()
 	d.mu.Lock()
 	if d.cfg.CustomKeys == nil || req.Clear {
 		d.cfg.CustomKeys = map[int]string{}
@@ -345,7 +352,7 @@ func (d *Daemon) handleGamePreset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	kb := d.orgb.Info()
+	kb, _ := d.activeKeyboardInfo()
 	name := strings.TrimSpace(req.Name)
 	id := strings.TrimSpace(req.ID)
 
@@ -661,6 +668,9 @@ func (d *Daemon) handleQuit(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"ok":true}`))
 	go func() {
 		time.Sleep(120 * time.Millisecond)
+		if d.w669KB != nil {
+			d.w669KB.Close()
+		}
 		if d.holtekMouse != nil {
 			d.holtekMouse.Close()
 		}

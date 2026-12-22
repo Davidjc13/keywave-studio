@@ -13,6 +13,7 @@ import (
 	"github.com/Davidjc13/keywave-studio/internal/config"
 	"github.com/Davidjc13/keywave-studio/internal/devices/mouse"
 	"github.com/Davidjc13/keywave-studio/internal/devices/openrgb"
+	"github.com/Davidjc13/keywave-studio/internal/devices/w669"
 	"github.com/Davidjc13/keywave-studio/internal/effects"
 	"github.com/Davidjc13/keywave-studio/internal/platform"
 	"github.com/Davidjc13/keywave-studio/internal/telemetry"
@@ -23,6 +24,7 @@ type Daemon struct {
 	rescanMu      sync.Mutex
 	cfg           config.StudioConfig
 	orgb          *openrgb.Client
+	w669KB        *w669.Driver
 	holtekMouse   *mouse.HoltekDriver
 	audio         *audio.Engine
 	tele          *telemetry.Engine
@@ -51,6 +53,7 @@ func NewDaemon(orgbAddr, listenAddr string) *Daemon {
 	d := &Daemon{
 		cfg:         cfg,
 		orgb:        orgb,
+		w669KB:      w669.NewDriver(),
 		holtekMouse: mouse.NewHoltekDriver(),
 		audio:       audio.NewEngine(21),
 		tele:        telemetry.NewEngine(),
@@ -63,7 +66,74 @@ func NewDaemon(orgbAddr, listenAddr string) *Daemon {
 	d.audio.SetParams(cfg.Sensitivity/100.0, cfg.Speed/100.0)
 	d.audio.SetPreferredSourceWithName(cfg.AudioSource, cfg.AudioSourceName)
 	d.ambi.SetActive(cfg.Mode == "ambilight")
+	if kb, _ := d.activeKeyboardInfo(); kb.Connected {
+		d.onKeyboardChanged(kb)
+	}
 	return d
+}
+
+// activeKeyboardInfo selects the active keyboard across OpenRGB and direct USB HID drivers (such as Artery W669),
+// merging both device lists so the studio UI can switch seamlessly between them.
+func (d *Daemon) activeKeyboardInfo() (openrgb.KeyboardInfo, bool) {
+	d.mu.Lock()
+	pref := strings.TrimSpace(d.cfg.DeviceName)
+	d.mu.Unlock()
+
+	var orgbKB openrgb.KeyboardInfo
+	if d.orgb != nil {
+		orgbKB = d.orgb.Info()
+	}
+	var wKB openrgb.KeyboardInfo
+	if d.w669KB != nil {
+		wKB = d.w669KB.Info()
+	}
+
+	mergedList := make([]openrgb.DeviceSummary, 0, len(wKB.Keyboards)+len(orgbKB.Keyboards))
+	seen := make(map[string]bool)
+	if wKB.Connected {
+		for _, item := range wKB.Keyboards {
+			key := strings.ToLower(item.Name)
+			if !seen[key] {
+				mergedList = append(mergedList, item)
+				seen[key] = true
+			}
+		}
+	}
+	if orgbKB.Connected {
+		for _, item := range orgbKB.Keyboards {
+			key := strings.ToLower(item.Name)
+			if !seen[key] {
+				mergedList = append(mergedList, item)
+				seen[key] = true
+			}
+		}
+	}
+
+	useW669 := false
+	switch {
+	case wKB.Connected && pref != "" && strings.EqualFold(pref, wKB.Name):
+		useW669 = true
+	case orgbKB.Connected && pref != "" && strings.EqualFold(pref, orgbKB.Name):
+		useW669 = false
+	case wKB.Connected && (!orgbKB.Connected || !orgbKB.HasKeyboard):
+		useW669 = true
+	case orgbKB.Connected && orgbKB.HasKeyboard:
+		useW669 = false
+	case wKB.Connected:
+		useW669 = true
+	}
+
+	if useW669 {
+		wKB.Keyboards = mergedList
+		if d.orgb != nil {
+			wKB.SyncDevices = d.orgb.SyncDeviceNamesForExternalKB()
+		}
+		return wKB, true
+	}
+	if len(mergedList) > 0 {
+		orgbKB.Keyboards = mergedList
+	}
+	return orgbKB, false
 }
 
 func (d *Daemon) activeMouseInfo() mouse.Info {
@@ -180,17 +250,26 @@ func (d *Daemon) RescanDevices() (openrgb.KeyboardInfo, error) {
 	if d.audio != nil {
 		d.audio.RefreshDevices()
 	}
-	rescanErr := d.orgb.RequestRescan(d.orgbAddr)
-	connErr := d.orgb.Connect(d.orgbAddr)
-	if connErr != nil {
-		time.Sleep(400 * time.Millisecond)
-		connErr = d.orgb.Connect(d.orgbAddr)
+	if d.w669KB != nil {
+		d.w669KB.Probe()
 	}
-	kb := d.orgb.Info()
-	if !d.orgb.MouseInfo().Connected && d.holtekMouse != nil {
+	var rescanErr, connErr error
+	if d.orgb != nil {
+		rescanErr = d.orgb.RequestRescan(d.orgbAddr)
+		connErr = d.orgb.Connect(d.orgbAddr)
+		if connErr != nil {
+			time.Sleep(400 * time.Millisecond)
+			connErr = d.orgb.Connect(d.orgbAddr)
+		}
+	}
+	if (d.orgb == nil || !d.orgb.MouseInfo().Connected) && d.holtekMouse != nil {
 		d.holtekMouse.Probe()
 	}
+	kb, usingW669 := d.activeKeyboardInfo()
 	d.onKeyboardChanged(kb)
+	if usingW669 && kb.Connected {
+		return kb, nil
+	}
 	if connErr != nil {
 		return kb, connErr
 	}
@@ -243,7 +322,8 @@ func (d *Daemon) hotplugLoop() {
 		}
 
 		addedOrReplugged := stableCount >= baseCount
-		hadKB := d.orgb.Info().HasKeyboard
+		curKB, _ := d.activeKeyboardInfo()
+		hadKB := curKB.HasKeyboard
 		baseFP = stableFP
 		baseCount = stableCount
 
@@ -259,7 +339,8 @@ func (d *Daemon) hotplugLoop() {
 					break
 				}
 			}
-			if !aborted && !d.orgb.Info().HasKeyboard {
+			afterKB, _ := d.activeKeyboardInfo()
+			if !aborted && !afterKB.HasKeyboard {
 				_, _ = d.RescanDevices()
 			}
 		}
@@ -311,20 +392,31 @@ func (d *Daemon) renderLoop() {
 
 		if !rescanning && d.orgb.ConsumeDeviceListUpdate() {
 			if err := d.orgb.Connect(d.orgbAddr); err == nil {
-				d.onKeyboardChanged(d.orgb.Info())
+				kbNow, _ := d.activeKeyboardInfo()
+				d.onKeyboardChanged(kbNow)
 				wasParked = false
 			}
 		}
 
-		kb := d.orgb.Info()
-		if !rescanning && !kb.Connected && time.Since(lastConnAttempt) >= 1200*time.Millisecond {
-			lastConnAttempt = time.Now()
-			if err := d.orgb.Connect(d.orgbAddr); err == nil {
-				kb = d.orgb.Info()
-				d.onKeyboardChanged(kb)
+		if !rescanning && d.w669KB != nil {
+			if _, reconnected := d.w669KB.ProbeIfStale(); reconnected {
+				kbNow, _ := d.activeKeyboardInfo()
+				d.onKeyboardChanged(kbNow)
 				wasParked = false
 			}
 		}
+
+		orgbKB := d.orgb.Info()
+		if !rescanning && !orgbKB.Connected && time.Since(lastConnAttempt) >= 1200*time.Millisecond {
+			lastConnAttempt = time.Now()
+			if err := d.orgb.Connect(d.orgbAddr); err == nil {
+				kbNow, _ := d.activeKeyboardInfo()
+				d.onKeyboardChanged(kbNow)
+				wasParked = false
+			}
+		}
+
+		kb, usingW669 := d.activeKeyboardInfo()
 
 		audioSnap := d.audio.Snapshot()
 		audioSt := d.audio.Status()
@@ -354,7 +446,16 @@ func (d *Daemon) renderLoop() {
 				if cfg.AuraSync {
 					syncPtr = &syncCol
 				}
-				if err := d.orgb.UpdateKeyboardLEDs(leds, syncPtr); err == nil {
+				var sendErr error
+				if usingW669 && d.w669KB != nil {
+					sendErr = d.w669KB.UpdateLEDs(leds)
+					if syncPtr != nil && d.orgb != nil {
+						_ = d.orgb.UpdateSyncOnly(*syncPtr)
+					}
+				} else {
+					sendErr = d.orgb.UpdateKeyboardLEDs(leds, syncPtr)
+				}
+				if sendErr == nil {
 					wasParked = parked
 				} else {
 					wasParked = false

@@ -82,7 +82,7 @@ func (s *StudioApp) layoutTopBar(gtx layout.Context, snap Snapshot) layout.Dimen
 					}),
 					layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						kbName := "Detecting OpenRGB keyboard..."
+						kbName := "Detecting keyboard..."
 						badgeTxt := "No Device"
 						if snap.Keyboard.Connected {
 							kbName = snap.Keyboard.Name

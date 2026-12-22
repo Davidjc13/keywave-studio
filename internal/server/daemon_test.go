@@ -17,6 +17,7 @@ import (
 	"github.com/Davidjc13/keywave-studio/internal/colorutil"
 	"github.com/Davidjc13/keywave-studio/internal/config"
 	"github.com/Davidjc13/keywave-studio/internal/devices/openrgb"
+	"github.com/Davidjc13/keywave-studio/internal/devices/w669"
 	"github.com/Davidjc13/keywave-studio/internal/effects"
 	"github.com/Davidjc13/keywave-studio/internal/platform"
 	"github.com/Davidjc13/keywave-studio/internal/telemetry"
@@ -405,5 +406,45 @@ func TestOpenRGBRescanReplugAndNewKeyboardHotplug(t *testing.T) {
 	fp2, c2 := platform.ReadHIDFingerprint()
 	if fp1 != fp2 || c1 != c2 {
 		t.Fatalf("expected deterministic HID fingerprint across consecutive reads, got %d vs %d", c1, c2)
+	}
+}
+
+func TestW669PreferredOverOpenRGBNonKeyboardFallback(t *testing.T) {
+	orgb := openrgb.NewClient()
+	orgb.SetInfoForTest(openrgb.KeyboardInfo{
+		DevIdx:      0,
+		Name:        "ASUS TUF GAMING A620M-PLUS",
+		NumLEDs:     1,
+		Rows:        1,
+		Cols:        1,
+		HasDirect:   true,
+		HasKeyboard: false,
+		Connected:   true,
+		Keyboards: []openrgb.DeviceSummary{
+			{DevIdx: 0, Name: "ASUS TUF GAMING A620M-PLUS", NumLEDs: 1, Rows: 1, Cols: 1, HasDirect: true},
+		},
+	})
+
+	id := w669.ParseIdentity("W669,34,KB,FR,7388USHEXYXREHJARGB,V3.13.04", "", "Gaming Keyboard")
+	wKBInfo, _, _ := w669.BuildKeyboardLayout(id)
+	wDrv := &w669.Driver{}
+	wDrv.SetInfoForTest(wKBInfo)
+
+	d := &Daemon{
+		cfg:    config.Default(),
+		orgb:   orgb,
+		w669KB: wDrv,
+		subs:   make(map[chan []byte]struct{}),
+	}
+
+	kb, usingW669 := d.activeKeyboardInfo()
+	if !usingW669 || !kb.HasKeyboard || kb.NumLEDs != 87 {
+		t.Fatalf("expected W669 87-key TKL selected over motherboard fallback, got usingW669=%v kb=%+v", usingW669, kb)
+	}
+	if len(kb.Keyboards) != 2 {
+		t.Fatalf("expected merged keyboard list of 2 devices, got %+v", kb.Keyboards)
+	}
+	if len(kb.SyncDevices) != 1 || kb.SyncDevices[0] != "ASUS TUF GAMING A620M-PLUS" {
+		t.Fatalf("expected motherboard exposed in SyncDevices, got %v", kb.SyncDevices)
 	}
 }

@@ -788,25 +788,62 @@ func (c *Client) UpdateKeyboardLEDs(leds []colorutil.RGB, syncColor *colorutil.R
 	}
 
 	if syncColor != nil {
-		for _, tgt := range c.syncTargets {
-			if tgt.HasDirect && tgt.NumLEDs > 0 {
-				an := tgt.NumLEDs
-				abuf := make([]byte, 6+4*an)
-				binary.LittleEndian.PutUint32(abuf[0:4], uint32(6+4*an))
-				binary.LittleEndian.PutUint16(abuf[4:6], uint16(an))
-				for i := 0; i < an; i++ {
-					off := 6 + i*4
-					abuf[off] = syncColor.R
-					abuf[off+1] = syncColor.G
-					abuf[off+2] = syncColor.B
-				}
-				_ = SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateLEDs, abuf)
-			} else if tgt.StaticMode != nil {
-				_ = SendPacket(c.conn, uint32(tgt.DevIdx), PktUpdateMode, buildUpdateModePayload(tgt.StaticMode, *syncColor))
-			}
-		}
+		c.sendSyncTargetsLocked(*syncColor, false)
 	}
 	return nil
+}
+
+// SyncDeviceNamesForExternalKB returns all non-mouse OpenRGB devices available for Peripheral/Aura Sync
+// when a direct-HID keyboard (such as Artery W669) is acting as the primary keyboard.
+func (c *Client) SyncDeviceNamesForExternalKB() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.info.Connected {
+		return nil
+	}
+	names := make([]string, 0, len(c.info.SyncDevices)+1)
+	if !c.info.HasKeyboard && c.info.Name != "" && (c.info.HasDirect || c.info.StaticMode != nil) {
+		names = append(names, c.info.Name)
+	}
+	names = append(names, c.info.SyncDevices...)
+	return names
+}
+
+// UpdateSyncOnly updates secondary OpenRGB peripheral devices (plus any non-keyboard fallback controller
+// such as an ASUS/MSI/Gigabyte motherboard) when an external direct-HID keyboard is active.
+func (c *Client) UpdateSyncOnly(syncColor colorutil.RGB) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil || !c.info.Connected {
+		return nil
+	}
+	c.sendSyncTargetsLocked(syncColor, !c.info.HasKeyboard)
+	return nil
+}
+
+func (c *Client) sendSyncTargetsLocked(syncColor colorutil.RGB, includeNonKBPrimary bool) {
+	sendOne := func(devIdx int, numLEDs int, hasDirect bool, staticMode *ModeMeta) {
+		if hasDirect && numLEDs > 0 {
+			abuf := make([]byte, 6+4*numLEDs)
+			binary.LittleEndian.PutUint32(abuf[0:4], uint32(6+4*numLEDs))
+			binary.LittleEndian.PutUint16(abuf[4:6], uint16(numLEDs))
+			for i := 0; i < numLEDs; i++ {
+				off := 6 + i*4
+				abuf[off] = syncColor.R
+				abuf[off+1] = syncColor.G
+				abuf[off+2] = syncColor.B
+			}
+			_ = SendPacket(c.conn, uint32(devIdx), PktUpdateLEDs, abuf)
+		} else if staticMode != nil {
+			_ = SendPacket(c.conn, uint32(devIdx), PktUpdateMode, buildUpdateModePayload(staticMode, syncColor))
+		}
+	}
+	if includeNonKBPrimary && c.info.DevIdx >= 0 {
+		sendOne(c.info.DevIdx, c.info.NumLEDs, c.info.HasDirect, c.info.StaticMode)
+	}
+	for _, tgt := range c.syncTargets {
+		sendOne(tgt.DevIdx, tgt.NumLEDs, tgt.HasDirect, tgt.StaticMode)
+	}
 }
 
 func isOpenRGBMouse(devType int, name string) bool {
