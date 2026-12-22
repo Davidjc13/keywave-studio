@@ -657,11 +657,21 @@ func (s *StudioApp) layoutLightingView(gtx layout.Context, snap Snapshot) layout
 						modeTxt := "AUTO"
 						modeCol := t.Pal.Green
 						if cfg.AudioSource != "" {
+							isApp := strings.HasPrefix(cfg.AudioSource, "app:")
 							if snap.Audio.ManualLocked {
-								modeTxt = "MANUAL"
-								modeCol = t.Pal.Cyan
+								if isApp {
+									modeTxt = "APP"
+									modeCol = t.Pal.Accent
+								} else {
+									modeTxt = "MANUAL"
+									modeCol = t.Pal.Cyan
+								}
 							} else {
-								modeTxt = "OFFLINE→AUTO"
+								if isApp {
+									modeTxt = "APP OFFLINE→AUTO"
+								} else {
+									modeTxt = "OFFLINE→AUTO"
+								}
 								modeCol = t.Pal.Amber
 							}
 						}
@@ -685,7 +695,7 @@ func (s *StudioApp) layoutLightingView(gtx layout.Context, snap Snapshot) layout
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return t.button(gtx, &s.btnAudioModal, "Select Audio Output ▾", BtnSecondary, true)
+										return t.button(gtx, &s.btnAudioModal, "Select App / Output ▾", BtnSecondary, true)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										if cfg.AudioSource == "" {
@@ -1605,7 +1615,36 @@ func (s *StudioApp) openAudioSelector(snap Snapshot) {
 			Active:   snap.Config.AudioSource == "",
 		},
 	}
+	// List running audio programs first so users can easily follow a specific app's rhythm
 	for _, dev := range snap.Audio.Devices {
+		if dev.Kind != "app" {
+			continue
+		}
+		id := dev.ID
+		if id == "" {
+			id = dev.Name
+		}
+		nm := dev.Name
+		if nm == "" {
+			nm = id
+		}
+		sub := "Program · Follow this app's rhythm"
+		if dev.Detail != "" && !strings.EqualFold(dev.Detail, nm) {
+			sub = "Program · " + dev.Detail
+		}
+		isSel := snap.Config.AudioSource != "" && (snap.Config.AudioSource == id || strings.EqualFold(snap.Config.AudioSource, nm))
+		opts = append(opts, selectorOption{
+			ID:       id,
+			Label:    nm,
+			Sublabel: sub,
+			Active:   isSel,
+		})
+	}
+	// Then list system audio output devices
+	for _, dev := range snap.Audio.Devices {
+		if dev.Kind == "app" {
+			continue
+		}
 		id := dev.ID
 		if id == "" {
 			id = dev.Name
@@ -1626,7 +1665,7 @@ func (s *StudioApp) openAudioSelector(snap Snapshot) {
 			Active:   isSel,
 		})
 	}
-	s.selector.Show("Select Audio Output Channel", opts, func(id, label string) {
+	s.selector.Show("Select Program or Audio Output", opts, func(id, label string) {
 		name := ""
 		if id != "" {
 			name = label

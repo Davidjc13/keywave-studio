@@ -38,8 +38,8 @@ if [[ "$SKIP_DEPS" == false ]]; then
     sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
 fi
 
-if [[ -f "$UDEV_RULES" ]] && [[ ! -f /etc/udev/rules.d/60-keywave-mouse.rules ]]; then
-    log "Installing udev permissions for Holtek / Redragon RGB gaming mice (04d9:fc61)..."
+if [[ -f "$UDEV_RULES" ]] && ! cmp -s "$UDEV_RULES" /etc/udev/rules.d/60-keywave-mouse.rules 2>/dev/null; then
+    log "Installing/updating udev permissions for supported USB HID keyboards & gaming mice..."
     sudo install -Dm644 "$UDEV_RULES" /etc/udev/rules.d/60-keywave-mouse.rules || true
     sudo udevadm control --reload-rules || true
     sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true

@@ -32,36 +32,56 @@ func streamDesktopAudio(
 		}
 
 		sinks, defSink := listPulseSinks()
+		apps := listPulseSinkInputs()
+		allCandidates := make([]endpointCandidate, 0, len(sinks)+len(apps))
+		allCandidates = append(allCandidates, sinks...)
+		allCandidates = append(allCandidates, apps...)
+
 		prefID, prefName := eng.PreferredSourceInfo()
-		target, hasTarget := selectAudioEndpoint(sinks, prefID, "", false, prevDefID, prefName)
+		target, hasTarget := selectAudioEndpoint(allCandidates, prefID, "", false, prevDefID, prefName)
 		if defSink != "" {
 			prevDefID = defSink
 		}
 
-		curSink := target.ID
+		curID := target.ID
 		curName := target.Name
-		monitor := "@DEFAULT_MONITOR@"
-		if hasTarget && curSink != "" {
-			monitor = curSink + ".monitor"
-		} else if defSink != "" {
-			curSink = defSink
-			curName = defSink
-			monitor = defSink + ".monitor"
+		curKind := target.Kind
+		curStreamIdx := target.StreamIndex
+
+		var args []string
+		if hasTarget && curKind == "app" && curStreamIdx != "" {
+			args = []string{
+				"--monitor-stream=" + curStreamIdx,
+				"--raw",
+				"--format=float32le",
+				"--rate=48000",
+				"--channels=2",
+				"--latency-msec=30",
+			}
+		} else {
+			monitor := "@DEFAULT_MONITOR@"
+			if hasTarget && curID != "" {
+				monitor = curID + ".monitor"
+			} else if defSink != "" {
+				curID = defSink
+				curName = defSink
+				monitor = defSink + ".monitor"
+			}
+			args = []string{
+				"--device=" + monitor,
+				"--raw",
+				"--format=float32le",
+				"--rate=48000",
+				"--channels=2",
+				"--latency-msec=30",
+			}
 		}
 		if curName == "" {
 			curName = "Default Audio Output"
 		}
-		eng.updateStatus(curSink, curName, candidatesToDeviceInfos(sinks))
+		eng.updateStatus(curID, curName, candidatesToDeviceInfos(allCandidates))
 
-		cmd := exec.Command(
-			"parecord",
-			"--device="+monitor,
-			"--raw",
-			"--format=float32le",
-			"--rate=48000",
-			"--channels=2",
-			"--latency-msec=30",
-		)
+		cmd := exec.Command("parecord", args...)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			time.Sleep(time.Second)
@@ -74,20 +94,34 @@ func streamDesktopAudio(
 
 		var recentSignal atomic.Bool
 		abortDone := make(chan struct{})
-		go func(activeSink, activeName string) {
+		go func(activeID, activeName, activeKind, activeStreamIdx string) {
 			watchTicker := time.NewTicker(1500 * time.Millisecond)
 			defer watchTicker.Stop()
 
 			checkSwitch := func() bool {
 				hasSig := recentSignal.Swap(false)
 				nextSinks, nextDef := listPulseSinks()
+				nextApps := listPulseSinkInputs()
+				nextAll := make([]endpointCandidate, 0, len(nextSinks)+len(nextApps))
+				nextAll = append(nextAll, nextSinks...)
+				nextAll = append(nextAll, nextApps...)
+
 				pID, pName := eng.PreferredSourceInfo()
-				nextTarget, ok := selectAudioEndpoint(nextSinks, pID, activeSink, hasSig, prevDefID, pName)
+				nextTarget, ok := selectAudioEndpoint(nextAll, pID, activeID, hasSig, prevDefID, pName)
 				if nextDef != "" {
 					prevDefID = nextDef
 				}
-				eng.updateStatus(activeSink, activeName, candidatesToDeviceInfos(nextSinks))
-				return ok && nextTarget.ID != "" && nextTarget.ID != activeSink
+				eng.updateStatus(activeID, activeName, candidatesToDeviceInfos(nextAll))
+				if !ok || nextTarget.ID == "" {
+					return false
+				}
+				if nextTarget.ID != activeID || nextTarget.Kind != activeKind {
+					return true
+				}
+				if nextTarget.Kind == "app" && nextTarget.StreamIndex != activeStreamIdx {
+					return true
+				}
+				return false
 			}
 
 			for {
@@ -112,7 +146,7 @@ func streamDesktopAudio(
 					return
 				}
 			}
-		}(curSink, curName)
+		}(curID, curName, curKind, curStreamIdx)
 
 		for {
 			if _, err := io.ReadFull(stdout, rawBuf); err != nil {
@@ -203,4 +237,12 @@ func listPulseSinks() ([]endpointCandidate, string) {
 	}
 	flush()
 	return res, defSink
+}
+
+func listPulseSinkInputs() []endpointCandidate {
+	out, err := exec.Command("pactl", "list", "sink-inputs").Output()
+	if err != nil {
+		return nil
+	}
+	return parsePulseSinkInputs(string(out))
 }

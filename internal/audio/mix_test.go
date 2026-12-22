@@ -167,3 +167,75 @@ func TestSelectAudioEndpointBluetoothSwitching(t *testing.T) {
 		t.Fatalf("expected friendly name fallback to match re-paired BT headphones, got %+v", ep)
 	}
 }
+
+func TestParsePulseSinkInputsAndAppSelection(t *testing.T) {
+	sample := `
+Sink Input #3998
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0,00 dB,   front-right: 65536 / 100% / 0,00 dB
+	Properties:
+		node.name = "spotifast.soloist.647c294a3171210d.output"
+		media.name = "Soloist output"
+
+Sink Input #4551
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Volume: aux0: 0 /   0% / -inf dB,   aux1: 0 /   0% / -inf dB
+	Properties:
+		media.name = "Spotify"
+		node.name = "spotify"
+		application.name = "Spotify"
+
+Sink Input #4656
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0,00 dB,   front-right: 65536 / 100% / 0,00 dB
+	Properties:
+		application.name = "Wwise"
+		application.process.binary = "bg3"
+		media.name = "bluez_output.88_0E_85_BB_B3_A7.1"
+`
+	apps := parsePulseSinkInputs(sample)
+	if len(apps) != 3 {
+		t.Fatalf("expected 3 app streams, got %d: %+v", len(apps), apps)
+	}
+	if apps[0].Name != "Soloist output" || apps[0].StreamIndex != "3998" || apps[0].Kind != "app" {
+		t.Fatalf("unexpected soloist entry: %+v", apps[0])
+	}
+	if apps[1].ID != "app:spotify" || apps[1].Name != "Spotify" || apps[1].StreamIndex != "4551" {
+		t.Fatalf("unexpected spotify entry: %+v", apps[1])
+	}
+	if apps[2].ID != "app:bg3" || apps[2].Name != "Wwise (bg3)" || apps[2].StreamIndex != "4656" {
+		t.Fatalf("unexpected bg3 entry: %+v", apps[2])
+	}
+
+	// Smart Auto must pick output devices, NOT individual apps
+	dev := endpointCandidate{
+		ID:              "bluez_output.88",
+		Name:            "BT Headphones",
+		Kind:            "device",
+		IsMultimediaDef: true,
+		IsConsoleDef:    true,
+	}
+	all := append([]endpointCandidate{dev}, apps...)
+	chosen, ok := selectAudioEndpoint(all, "", "", false, "")
+	if !ok || chosen.ID != dev.ID {
+		t.Fatalf("expected Smart Auto to select device %q, got %+v", dev.ID, chosen)
+	}
+
+	// Manual app selection locks onto Spotify stream
+	chosen, ok = selectAudioEndpoint(all, "app:spotify", dev.ID, true, dev.ID, "Spotify")
+	if !ok || chosen.ID != "app:spotify" || chosen.StreamIndex != "4551" {
+		t.Fatalf("expected manual selection to lock onto app:spotify, got %+v", chosen)
+	}
+
+	// When chosen app is closed/offline, gracefully fall back to Smart Auto device
+	chosen, ok = selectAudioEndpoint([]endpointCandidate{dev}, "app:spotify", dev.ID, false, dev.ID, "Spotify")
+	if !ok || chosen.ID != dev.ID {
+		t.Fatalf("expected offline app fallback to device %q, got %+v", dev.ID, chosen)
+	}
+}

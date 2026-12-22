@@ -29,6 +29,8 @@ type Snapshot struct {
 type DeviceInfo struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
+	Kind      string `json:"kind,omitempty"`   // "device" (default) or "app"
+	Detail    string `json:"detail,omitempty"` // Optional extra context (e.g. binary/media name)
 	IsDefault bool   `json:"is_default"`
 }
 
@@ -222,9 +224,15 @@ func candidatesToDeviceInfos(cands []endpointCandidate) []DeviceInfo {
 		if name == "" {
 			continue
 		}
+		kind := c.Kind
+		if kind == "" {
+			kind = "device"
+		}
 		out = append(out, DeviceInfo{
 			ID:        c.ID,
 			Name:      name,
+			Kind:      kind,
+			Detail:    c.Detail,
 			IsDefault: c.IsMultimediaDef || c.IsConsoleDef,
 		})
 	}

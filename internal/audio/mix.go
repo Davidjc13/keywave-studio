@@ -198,6 +198,12 @@ func appendDecodedMonoFrames(dst []float64, buf []byte, numFrames int, info wave
 type endpointCandidate struct {
 	ID              string
 	Name            string
+	Kind            string // "device" (default/empty) or "app"
+	Detail          string
+	StreamIndex     string // Linux PulseAudio/PipeWire sink-input index when Kind == "app"
+	AppName         string
+	Binary          string
+	MediaName       string
 	Peak            float64
 	Running         bool // e.g. PulseAudio/PipeWire RUNNING state when Peak isn't metered
 	IsMultimediaDef bool
@@ -268,8 +274,16 @@ func selectAudioEndpoint(
 
 	var multiDef, consoleDef, commDef, curEp *endpointCandidate
 	var loudest *endpointCandidate
+	var firstDevice *endpointCandidate
 	for i := range endpoints {
 		ep := &endpoints[i]
+		// Smart Auto only selects output devices, never individual app streams unless explicitly chosen.
+		if ep.Kind == "app" {
+			continue
+		}
+		if firstDevice == nil {
+			firstDevice = ep
+		}
 		if ep.IsMultimediaDef && multiDef == nil {
 			multiDef = ep
 		}
@@ -295,7 +309,10 @@ func selectAudioEndpoint(
 		defEp = commDef
 	}
 	if defEp == nil {
-		defEp = &endpoints[0]
+		defEp = firstDevice
+	}
+	if defEp == nil {
+		return endpointCandidate{}, false
 	}
 
 	// 1. If OS default multimedia device just transitioned (e.g. user connected BT headphones), follow it immediately.
@@ -327,4 +344,197 @@ func selectAudioEndpoint(
 
 	// 5. All endpoints are currently silent: park on the OS default multimedia endpoint so startup latency is zero when playback starts.
 	return *defEp, true
+}
+
+func parsePulseProp(line string) (string, string, bool) {
+	eq := strings.IndexByte(line, '=')
+	if eq <= 0 {
+		return "", "", false
+	}
+	k := strings.TrimSpace(line[:eq])
+	v := strings.TrimSpace(line[eq+1:])
+	v = strings.Trim(v, `"`)
+	return k, v, true
+}
+
+// parsePulseSinkInputs parses `pactl list sink-inputs` output into deduplicated per-program audio candidates.
+func parsePulseSinkInputs(out string) []endpointCandidate {
+	type rawStream struct {
+		idx       string
+		corked    bool
+		muted     bool
+		zeroVol   bool
+		appName   string
+		binary    string
+		nodeName  string
+		mediaName string
+	}
+
+	var streams []rawStream
+	var cur rawStream
+	inStream := false
+	inProps := false
+
+	flush := func() {
+		if inStream && cur.idx != "" {
+			streams = append(streams, cur)
+		}
+		cur = rawStream{}
+		inProps = false
+	}
+
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if v, ok := strings.CutPrefix(line, "Sink Input #"); ok {
+			flush()
+			inStream = true
+			cur.idx = strings.TrimSpace(v)
+			continue
+		}
+		if !inStream {
+			continue
+		}
+		if line == "Properties:" {
+			inProps = true
+			continue
+		}
+		if !inProps {
+			if v, ok := strings.CutPrefix(line, "Corked:"); ok {
+				cur.corked = strings.EqualFold(strings.TrimSpace(v), "yes")
+			} else if v, ok := strings.CutPrefix(line, "Mute:"); ok {
+				cur.muted = strings.EqualFold(strings.TrimSpace(v), "yes")
+			} else if v, ok := strings.CutPrefix(line, "Volume:"); ok {
+				// Mark zero volume only if every reported percentage is 0%
+				cur.zeroVol = strings.Contains(v, "/   0%") || strings.Contains(v, "/ 0%")
+				if cur.zeroVol {
+					// If any channel is non-zero (e.g. "100%" or "50%"), clear zeroVol
+					for _, part := range strings.Split(v, ",") {
+						if pIdx := strings.IndexByte(part, '%'); pIdx > 0 {
+							sub := strings.TrimSpace(part[:pIdx])
+							if slash := strings.LastIndexByte(sub, '/'); slash >= 0 {
+								sub = strings.TrimSpace(sub[slash+1:])
+							}
+							if sub != "0" && sub != "" {
+								cur.zeroVol = false
+								break
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+		k, v, ok := parsePulseProp(line)
+		if !ok || v == "" {
+			continue
+		}
+		switch k {
+		case "application.name":
+			cur.appName = v
+		case "application.process.binary":
+			cur.binary = v
+		case "node.name":
+			cur.nodeName = v
+		case "media.name":
+			cur.mediaName = v
+		}
+	}
+	flush()
+
+	scoreOf := func(s rawStream) int {
+		sc := 0
+		if !s.corked {
+			sc += 4
+		}
+		if !s.muted {
+			sc += 2
+		}
+		if !s.zeroVol {
+			sc += 1
+		}
+		return sc
+	}
+
+	type bestEntry struct {
+		cand  endpointCandidate
+		score int
+	}
+	byID := make(map[string]bestEntry, len(streams))
+	order := make([]string, 0, len(streams))
+
+	for _, s := range streams {
+		// Ignore KeyWave's own capture processes if they ever show up
+		lowBin := strings.ToLower(s.binary)
+		lowApp := strings.ToLower(s.appName)
+		if strings.Contains(lowBin, "parecord") || strings.Contains(lowBin, "keywave") || strings.Contains(lowApp, "keywave") {
+			continue
+		}
+
+		// Stable key: prefer binary, then application.name, then node.name, then media.name
+		keySrc := s.binary
+		if keySrc == "" {
+			keySrc = s.appName
+		}
+		if keySrc == "" {
+			keySrc = s.nodeName
+		}
+		if keySrc == "" {
+			keySrc = s.mediaName
+		}
+		if keySrc == "" {
+			continue
+		}
+		id := "app:" + strings.ToLower(strings.TrimSpace(keySrc))
+
+		// Human-readable display name
+		name := s.appName
+		if name != "" && s.binary != "" &&
+			!strings.EqualFold(name, s.binary) &&
+			!strings.Contains(strings.ToLower(name), strings.ToLower(s.binary)) {
+			name = name + " (" + s.binary + ")"
+		}
+		if name == "" {
+			if s.mediaName != "" {
+				name = s.mediaName
+			} else if s.binary != "" {
+				name = s.binary
+			} else {
+				name = s.nodeName
+			}
+		}
+
+		detail := ""
+		if s.mediaName != "" && !strings.EqualFold(s.mediaName, name) && !strings.HasPrefix(s.mediaName, "bluez_output.") && !strings.HasPrefix(s.mediaName, "alsa_output.") {
+			detail = s.mediaName
+		} else if s.binary != "" && !strings.EqualFold(s.binary, name) {
+			detail = s.binary
+		}
+
+		cand := endpointCandidate{
+			ID:          id,
+			Name:        name,
+			Kind:        "app",
+			Detail:      detail,
+			StreamIndex: s.idx,
+			AppName:     s.appName,
+			Binary:      s.binary,
+			MediaName:   s.mediaName,
+			Running:     !s.corked && !s.muted,
+		}
+		sc := scoreOf(s)
+		if prev, exists := byID[id]; exists {
+			if sc >= prev.score {
+				byID[id] = bestEntry{cand: cand, score: sc}
+			}
+		} else {
+			byID[id] = bestEntry{cand: cand, score: sc}
+			order = append(order, id)
+		}
+	}
+
+	res := make([]endpointCandidate, 0, len(order))
+	for _, id := range order {
+		res = append(res, byID[id].cand)
+	}
+	return res
 }
